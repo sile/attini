@@ -191,17 +191,41 @@ attaches it again. Keeping images alive across a summary would mean
 summarising them too, which attini has no way to do.
 
 Does DeepSeek's image input take a data URL or an uploaded file id, and what
-is the exact parameter name? The shape above is the OpenAI Chat Completions
-one; the DeepSeek pages have to be checked at implementation time, and
-whatever they say wins. If the API wants an upload first, the design gains a
-step in the shell -- read, upload, reference -- and the message part carries
-an id instead of a data URL; everything else (the flag, the guard, the
-session record) stands.
+is the exact parameter name? Settled: the DeepSeek API docs describe the
+OpenAI-compatible Chat Completions shape this design assumes. A base64 data
+URL in an `image_url` part is method 1 of the three they document, and it is
+the only one this design uses -- no upload, no external URL. The part is
+`{"type": "image_url", "image_url": {"url": "data:..."}}`, text and images
+in a `content` array, in `user` messages (images in `assistant` messages are
+rejected with a 400, which attini never produces). The defaults the docs give
+are the ones the design relies on: format is detected from the file content,
+not the name or a declared MIME type, and the formats are JPEG, PNG, GIF and
+WebP -- the same four the sniff accepts.
 
 Does the model DeepSeek serves keep taking images after the first turn, or
 must each request resend them? The API is stateless, so the client resends
-what the conversation holds, which the design already does; this is only
-worth confirming against the docs.
+what the conversation holds, which the design already does; the docs describe
+only per-request inputs, so resending the history is the only way an earlier
+image can matter again.
+
+What cap does `IMAGE_MAX_BYTES` take? The docs give a 48 MiB request body, a
+32 MiB cap per base64 image, and 1024 tokens per image after the service
+resizes it to roughly a 1300x1300 pixel count. The cap here is 8 MiB of the
+*original* file: base64 inflates it about 4/3 to ~10.7 MiB, so two or three
+images still leave room under the body limit, and an image past 8 MiB cannot
+show anything an image under it does not, since the service shrinks it before
+inference anyway. The cap is attini's own guard -- it keeps one turn's memory
+and one turn's request bounded -- not a restatement of the service's limits;
+the service's own limits are still checked against the encoded size.
+
+Is a `detail` field sent? No. The docs offer `low` (downscale to 512x512),
+`high` / `original` / `auto` (keep the original); omitting it takes the
+default. The trial sends no `detail` and takes the default, so that the first
+thing measured is the picture, not a downscaling choice; `low` is a later
+flag of its own if cost turns out to matter.
+
+Which model carries the images? Today's `DEFAULT_MODEL` is `deepseek-flash`,
+which the image docs name, so the trial needs no model change.
 
 How are multiple images on one turn ordered and labelled? Array order, no
 labels, which is also the wire array's order. If a label turns out to matter
