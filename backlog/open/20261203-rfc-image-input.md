@@ -126,15 +126,38 @@ image path the session has already allowed is read without asking again,
 and one it has not is asked once.
 
 The alternative that is worth weighing is the opposite one: an image tool. It
-was rejected too, and the shape is the reason. An image has to reach the model
-as an image *before* it can answer, so the only useful position for one is a
-user message, and a tool result is not one. A tool could fetch an image into
-a later turn's user message, but that turn is a new request with a new
-approval, so the tool saves a flag in exchange for a state machine that has to
-remember which images are pending. It also falls the wrong side of the rule
-`docs/design/intentionally-not-supported.md` item 10 sets: a tool has to earn
-its place by what the model already cannot do, and "attach this file to my
-next message" is exactly the human's job already.
+is deferred rather than rejected, and the shape is the reason. An image has to
+reach the model as an image *before* it can answer, so the only useful
+position for one is a user message, and a tool result is not one. A tool could
+fetch an image into a later turn's user message, but that turn is a new
+request with a new approval, so the tool saves a flag in exchange for a state
+machine that has to remember which images are pending, and it spends a turn
+fetching a file the model cannot see until the next one.
+
+The consent part of that objection is answerable: an image rule in the
+permission file, shaped like the `read` rule, would keep a tool inside a
+boundary the human drew in advance, so "an image arrives at a moment the human
+did not pick" becomes "an image arrives where the human pre-approved". What
+is left is cost and reversibility. A tool touches the tool registry, its
+schema and description, the execution arm, a permission kind, the session
+record and the tests, and once the model has an image tool in its list, that
+habit is part of the transcript's behaviour; deleting it later is not
+subtracting one flag. A `--image` flag is one argument, one message field, one
+`if` in the serialiser, and one session-side directory -- a block that can be
+removed as a block.
+
+That matters because whether image input is worth having is itself unproven.
+This is a trial, not a settled feature: the flag goes in so that the pairing
+with a drawing tool can be tried on real work, and if the trial shows it does
+not earn its keep, it is removed. A form that can be removed cheaply is worth
+more at this stage than a form that is easier to call, and the cheap removal
+is the flag.
+
+The trial's scope is deliberately the minimum: `--image PATH`, repeatable,
+and nothing else. A shortcut for re-attaching the image from the previous turn
+is the obvious next convenience, and it stays out until there is evidence that
+the plain flag is being used -- a shortcut added before the trial would make
+the trial measure the shortcut instead of the feature.
 
 Inlining the base64 into `conversation.jsonl`: it needs no separate image
 directory, and it is rejected because every record line becomes megabytes and
@@ -183,6 +206,16 @@ worth confirming against the docs.
 How are multiple images on one turn ordered and labelled? Array order, no
 labels, which is also the wire array's order. If a label turns out to matter
 to the model, it is one string per part, not a redesign.
+
+Does the trial earn its place? That is the question the item exists to put to
+real use, and it is answered by using it, not by this document. If a session
+with a drawing tool and `--image` produces corrections the markup alone would
+not have, the flag stays and an image tool may be worth a new item; if it does
+not, the flag is removed and this record of the trial is what says why.
+
+Should a shortcut re-attach the image from the previous turn (`--image -` or
+similar)? Not in this trial. The flag alone is the feature being measured, and
+a shortcut added up front would blur what the trial shows.
 
 ## Outcome
 
