@@ -114,6 +114,28 @@ and it puts an image the model "decided" to look at into the transcript,
 which is a consent question attini answers by keeping image input where the
 human put it.
 
+Letting `read` take an image and returning the bytes in the tool result: it
+needs no flag and reuses the read rule exactly. It is rejected because the
+bytes would arrive as the *result* of a call -- after the request that asked
+for it -- so a turn would be spent fetching a file the model cannot see yet,
+and a tool result is a string, which is the wrong carrier for a picture.
+There is a smaller version of this that is not rejected, and is worth
+keeping in view: the rejection is about the bytes, not about the human being
+asked. The `read` approval and `--image` should be the same prompt, so an
+image path the session has already allowed is read without asking again,
+and one it has not is asked once.
+
+The alternative that is worth weighing is the opposite one: an image tool. It
+was rejected too, and the shape is the reason. An image has to reach the model
+as an image *before* it can answer, so the only useful position for one is a
+user message, and a tool result is not one. A tool could fetch an image into
+a later turn's user message, but that turn is a new request with a new
+approval, so the tool saves a flag in exchange for a state machine that has to
+remember which images are pending. It also falls the wrong side of the rule
+`docs/design/intentionally-not-supported.md` item 10 sets: a tool has to earn
+its place by what the model already cannot do, and "attach this file to my
+next message" is exactly the human's job already.
+
 Inlining the base64 into `conversation.jsonl`: it needs no separate image
 directory, and it is rejected because every record line becomes megabytes and
 compaction, which is line-based, has to carry them or drop them. A hash plus
@@ -132,6 +154,18 @@ images because the session holds them -- so the alternative is really "do
 not resend", which cannot work.
 
 ## Open questions
+
+Should the file be re-read for every request, or is the session-side copy the
+only copy? The design has the session side keep it, like everything else the
+transcript holds, so a later turn resends the same bytes because the history
+needs them. Re-reading the path would make the picture change under the
+session when the file is rebuilt, which is the same surprise as editing a file
+after a tool result quoted it.
+
+Should compaction keep images? No: a summary is text, so an image the summary
+covers is dropped from what is resent, and a session that needs it again
+attaches it again. Keeping images alive across a summary would mean
+summarising them too, which attini has no way to do.
 
 Does DeepSeek's image input take a data URL or an uploaded file id, and what
 is the exact parameter name? The shape above is the OpenAI Chat Completions
