@@ -23,7 +23,19 @@ use nojson::{DisplayJson, Json, JsonFormatter, JsonParseError, RawJsonValue};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatMessage {
     System(String),
-    User(String),
+    User {
+        text: String,
+        /// Images attached to the turn, in the order they were given.
+        /// Each entry names the bytes; it does not carry them -- see
+        /// [`ImageRef`] for why. The shell replaces this variant with
+        /// [`Self::Images`] once it has read the bytes; a message still
+        /// in this form is text only.
+        images: Vec<ImageRef>,
+    },
+    /// A user turn carrying images, with the bytes in hand. Built by the
+    /// shell from [`Self::User`] just before the request is serialised;
+    /// it is never stored, so a session record cannot outgrow its bytes.
+    Images(UserContent),
     Assistant {
         content: String,
         tool_calls: Vec<ToolCall>,
@@ -34,12 +46,64 @@ pub enum ChatMessage {
     },
 }
 
+/// A reference to one image attached to a user turn. The bytes are not
+/// here on purpose: they live in the session directory under
+/// `images/<sha256>`, and the shell reads them back into an
+/// [`ImagePart`] when the request is built. Keeping base64 out of the
+/// message type keeps the conversation the agent holds small.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageRef {
+    /// Media type sniffed from the file's leading bytes, e.g.
+    /// `image/png`.
+    pub media_type: String,
+    /// Size of the original (decoded) bytes, for the session record.
+    pub bytes: u64,
+    /// Lowercase hex SHA-256 of the original bytes; also the name of
+    /// the file under the session's `images/` directory.
+    pub sha256: String,
+}
+
+/// The wire-only shape of one image: what the request body carries for
+/// a `"type": "image_url"` part once the shell has read the bytes and
+/// encoded them. This is built at request time and never stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImagePart {
+    pub media_type: String,
+    pub data_base64: String,
+}
+impl ImagePart {
+    /// The `data:` URL this part is sent as.
+    pub fn data_url(&self) -> String {
+        format!("data:{};base64,{}", self.media_type, self.data_base64)
+    }
+}
+
+/// The `content` array of a user message that carries images, as it
+/// goes on the wire: a `text` part first, then one `image_url` part per
+/// image. The message itself holds [`ImageRef`]s (no bytes); the shell
+/// turns each one into an [`ImagePart`] when it builds the request, and
+/// [`ChatRequest`] is built with the same images substituted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserContent {
+    pub text: String,
+    pub images: Vec<ImagePart>,
+}
+
 impl ChatMessage {
     /// Convenience constructor for a plain assistant text turn.
     pub fn assistant_text(content: impl Into<String>) -> Self {
         Self::Assistant {
             content: content.into(),
             tool_calls: Vec::new(),
+        }
+    }
+
+    /// Convenience constructor for a user turn with no images. Keeps
+    /// the call sites and tests that predate image input one line long.
+    pub fn user(text: impl Into<String>) -> Self {
+        Self::User {
+            text: text.into(),
+            images: Vec::new(),
         }
     }
 }
@@ -63,9 +127,22 @@ impl DisplayJson for ChatMessage {
                 f.member("role", "system")?;
                 f.member("content", content)
             }),
-            ChatMessage::User(content) => f.object(|f| {
+            ChatMessage::User { text, images } => f.object(|f| {
                 f.member("role", "user")?;
-                f.member("content", content)
+                // No bytes in the message means no images on the wire: a
+                // user turn is a string unless the shell has substituted
+                // [`UserContent`] for it. Keeping the plain-string shape
+                // for the common case is what leaves a session that never
+                // attaches an image sending the body it sent before.
+                debug_assert!(
+                    images.is_empty(),
+                    "a user message with an ImageRef needs its bytes substituted before serialising"
+                );
+                f.member("content", text)
+            }),
+            ChatMessage::Images(UserContent { text, images }) => f.object(|f| {
+                f.member("role", "user")?;
+                f.member("content", &ContentParts { text, images })
             }),
             ChatMessage::Assistant {
                 content,
@@ -95,6 +172,65 @@ impl DisplayJson for ChatMessage {
                 f.member("content", content)
             }),
         }
+    }
+}
+
+/// The `content` array's JSON form: `[{"type":"text",...}, {"type":"image_url",...}, ...]`.
+struct ContentParts<'a> {
+    text: &'a str,
+    images: &'a [ImagePart],
+}
+
+impl DisplayJson for ContentParts<'_> {
+    fn fmt(&self, f: &mut JsonFormatter<'_, '_>) -> std::fmt::Result {
+        f.array(|f| {
+            f.element(&PartOnWire {
+                kind: "text",
+                text: self.text,
+            })?;
+            for image in self.images {
+                let url = image.data_url();
+                f.element(&ImagePartOnWire { url: &url })?;
+            }
+            Ok(())
+        })
+    }
+}
+
+struct PartOnWire<'a> {
+    kind: &'a str,
+    text: &'a str,
+}
+
+impl DisplayJson for PartOnWire<'_> {
+    fn fmt(&self, f: &mut JsonFormatter<'_, '_>) -> std::fmt::Result {
+        f.object(|f| {
+            f.member("type", self.kind)?;
+            f.member("text", self.text)
+        })
+    }
+}
+
+struct ImagePartOnWire<'a> {
+    url: &'a str,
+}
+
+impl DisplayJson for ImagePartOnWire<'_> {
+    fn fmt(&self, f: &mut JsonFormatter<'_, '_>) -> std::fmt::Result {
+        f.object(|f| {
+            f.member("type", "image_url")?;
+            f.member("image_url", &ImageUrlOnWire { url: self.url })
+        })
+    }
+}
+
+struct ImageUrlOnWire<'a> {
+    url: &'a str,
+}
+
+impl DisplayJson for ImageUrlOnWire<'_> {
+    fn fmt(&self, f: &mut JsonFormatter<'_, '_>) -> std::fmt::Result {
+        f.object(|f| f.member("url", self.url))
     }
 }
 
@@ -465,7 +601,7 @@ mod tests {
             "deepseek-v4-flash",
             vec![
                 ChatMessage::System("You are a helpful assistant.".to_string()),
-                ChatMessage::User("Hello".to_string()),
+                ChatMessage::user("Hello"),
             ],
         );
         assert_eq!(
@@ -476,55 +612,51 @@ mod tests {
 
     #[test]
     fn chat_request_escapes_special_characters() {
-        let request = ChatRequest::new(
-            "m",
-            vec![ChatMessage::User("line1\nline2\t\"quoted\"".to_string())],
-        );
+        let request = ChatRequest::new("m", vec![ChatMessage::user("line1\nline2\t\"quoted\"")]);
         let json = request.to_json_string();
         assert!(json.contains(r#""content":"line1\nline2\t\"quoted\"""#));
     }
 
     #[test]
     fn chat_request_defaults_to_temperature_zero() {
-        let request = ChatRequest::new("m", vec![ChatMessage::User("hi".to_string())]);
+        let request = ChatRequest::new("m", vec![ChatMessage::user("hi")]);
         let json = request.to_json_string();
         assert!(json.contains(r#""temperature":0"#), "unexpected: {json}");
     }
 
     #[test]
     fn chat_request_serialises_temperature_when_overridden() {
-        let request = ChatRequest::new("m", vec![ChatMessage::User("hi".to_string())])
-            .with_temperature(Some(1.0));
+        let request =
+            ChatRequest::new("m", vec![ChatMessage::user("hi")]).with_temperature(Some(1.0));
         let json = request.to_json_string();
         assert!(json.contains(r#""temperature":1"#), "unexpected: {json}");
     }
 
     #[test]
     fn chat_request_omits_temperature_when_none() {
-        let request =
-            ChatRequest::new("m", vec![ChatMessage::User("hi".to_string())]).with_temperature(None);
+        let request = ChatRequest::new("m", vec![ChatMessage::user("hi")]).with_temperature(None);
         let json = request.to_json_string();
         assert!(!json.contains("temperature"), "unexpected: {json}");
     }
 
     #[test]
     fn chat_request_serialises_max_tokens_when_present() {
-        let request = ChatRequest::new("m", vec![ChatMessage::User("hi".to_string())])
-            .with_max_tokens(Some(512));
+        let request =
+            ChatRequest::new("m", vec![ChatMessage::user("hi")]).with_max_tokens(Some(512));
         let json = request.to_json_string();
         assert!(json.contains(r#""max_tokens":512"#), "unexpected: {json}");
     }
 
     #[test]
     fn chat_request_omits_max_tokens_when_absent() {
-        let request = ChatRequest::new("m", vec![ChatMessage::User("hi".to_string())]);
+        let request = ChatRequest::new("m", vec![ChatMessage::user("hi")]);
         let json = request.to_json_string();
         assert!(!json.contains("max_tokens"), "unexpected: {json}");
     }
 
     #[test]
     fn chat_request_always_disables_thinking() {
-        let request = ChatRequest::new("m", vec![ChatMessage::User("hi".to_string())]);
+        let request = ChatRequest::new("m", vec![ChatMessage::user("hi")]);
         let json = request.to_json_string();
         assert!(
             json.contains(r#""thinking":{"type":"disabled"}"#),
@@ -538,7 +670,7 @@ mod tests {
 
     #[test]
     fn chat_request_omits_tools_when_empty() {
-        let request = ChatRequest::new("m", vec![ChatMessage::User("hi".to_string())]);
+        let request = ChatRequest::new("m", vec![ChatMessage::user("hi")]);
         let json = request.to_json_string();
         assert!(!json.contains("\"tools\""), "unexpected tools: {json}");
     }
@@ -546,15 +678,60 @@ mod tests {
     #[test]
     fn chat_request_serialises_tools_when_present() {
         let request =
-            ChatRequest::new("m", vec![ChatMessage::User("hi".to_string())]).with_tools(vec![
-                ToolDef {
-                    name: "list".to_string(),
-                    description: "List entries".to_string(),
-                    parameters_json: r#"{"type":"object","properties":{}}"#.to_string(),
-                },
-            ]);
+            ChatRequest::new("m", vec![ChatMessage::user("hi")]).with_tools(vec![ToolDef {
+                name: "list".to_string(),
+                description: "List entries".to_string(),
+                parameters_json: r#"{"type":"object","properties":{}}"#.to_string(),
+            }]);
         let json = request.to_json_string();
         assert!(json.contains(r#""tools":[{"type":"function","function":{"name":"list","description":"List entries","parameters":{"type":"object","properties":{}}}}]"#), "unexpected: {json}");
+    }
+
+    #[test]
+    fn user_message_without_images_serialises_content_as_a_string() {
+        // The common case: a turn with no image is still a bare string on
+        // the wire, which is the body every pre-image session sends.
+        let msg = ChatMessage::user("hello");
+        assert_eq!(
+            Json(&msg).to_string(),
+            r#"{"role":"user","content":"hello"}"#
+        );
+    }
+
+    #[test]
+    fn user_message_with_images_serialises_a_content_array() {
+        let msg = ChatMessage::Images(UserContent {
+            text: "what is this?".to_string(),
+            images: vec![ImagePart {
+                media_type: "image/png".to_string(),
+                data_base64: "iVBORw0".to_string(),
+            }],
+        });
+        assert_eq!(
+            Json(&msg).to_string(),
+            r#"{"role":"user","content":[{"type":"text","text":"what is this?"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0"}}]}"#
+        );
+    }
+
+    #[test]
+    fn user_message_with_several_images_keeps_their_order() {
+        let msg = ChatMessage::Images(UserContent {
+            text: "compare".to_string(),
+            images: vec![
+                ImagePart {
+                    media_type: "image/png".to_string(),
+                    data_base64: "AAA".to_string(),
+                },
+                ImagePart {
+                    media_type: "image/jpeg".to_string(),
+                    data_base64: "BBB".to_string(),
+                },
+            ],
+        });
+        assert_eq!(
+            Json(&msg).to_string(),
+            r#"{"role":"user","content":[{"type":"text","text":"compare"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAA"}},{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,BBB"}}]}"#
+        );
     }
 
     #[test]

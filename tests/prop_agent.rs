@@ -236,7 +236,7 @@ fn count_assistant(core: &AgentCore) -> usize {
 fn count_user(core: &AgentCore) -> usize {
     core.conversation()
         .iter()
-        .filter(|m| matches!(m, ChatMessage::User(_)))
+        .filter(|m| matches!(m, ChatMessage::User { .. }))
         .count()
 }
 

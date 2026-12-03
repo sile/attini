@@ -1487,7 +1487,7 @@ impl AgentCore {
             self.metrics.user_messages_rejected_while_active.inc();
             return Vec::new();
         }
-        self.conversation.push(ChatMessage::User(text));
+        self.conversation.push(ChatMessage::user(text));
         let id = self.mint_id();
         self.pending = Some(Pending {
             id,
@@ -2178,7 +2178,7 @@ mod tests {
         let actions = user(&mut core, "hello");
         assert_eq!(core.status(), Status::AwaitingModel);
         assert_eq!(core.conversation().len(), 1);
-        assert!(matches!(core.conversation()[0], ChatMessage::User(_)));
+        assert!(matches!(core.conversation()[0], ChatMessage::User { .. }));
         assert!(matches!(actions[0], Action::StartRequest { .. }));
         assert!(actions.contains(&Action::Redraw));
         assert!(core.active_request().is_some());
@@ -2362,10 +2362,10 @@ mod tests {
         });
         let messages = messages.expect("StartRequest present");
         assert_eq!(messages.len(), 3);
-        assert!(matches!(messages[0], ChatMessage::User(_)));
+        assert!(matches!(messages[0], ChatMessage::User { .. }));
         assert!(matches!(messages[1], ChatMessage::Assistant { .. }));
         match &messages[2] {
-            ChatMessage::User(content) => assert_eq!(content, "second"),
+            ChatMessage::User { text, .. } => assert_eq!(text, "second"),
             other => panic!("expected user, got {other:?}"),
         }
     }

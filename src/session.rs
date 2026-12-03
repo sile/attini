@@ -23,7 +23,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use nojson::{DisplayJson, Json, JsonFormatter, JsonParseError, RawJson};
 
-use crate::sansio::deepseek::{ChatMessage, ToolCall};
+use crate::sansio::deepseek::{ChatMessage, ImageRef, ToolCall};
 
 /// Handle to an open session directory. Holds the LOCK file open
 /// for the lifetime of this value; drop it via [`Session::close`]
@@ -792,6 +792,12 @@ pub enum SessionRecord {
     User {
         ts: u64,
         text: String,
+        /// Attached images, in the order they were given. Empty for the
+        /// common case, and omitted from the line when empty so an
+        /// image-free record is byte-for-byte what it was before image
+        /// input existed. The bytes themselves live in
+        /// `images/<sha256>` beside the session.
+        images: Vec<ImageRef>,
     },
     Assistant {
         ts: u64,
@@ -823,10 +829,7 @@ pub enum SessionRecord {
     /// carried a `usage` object. Compaction reads the latest
     /// `prompt_tokens` from these records to decide whether to
     /// summarise before the next invocation.
-    TokenUsage {
-        ts: u64,
-        body: TokenUsageBody,
-    },
+    TokenUsage { ts: u64, body: TokenUsageBody },
     /// A compaction summary that replaces the range of real records
     /// from `since_ts` up to and including `cutoff_ts`. Multiple
     /// summaries accumulate in time order; the shell reads them all
@@ -1021,10 +1024,14 @@ impl DisplayJson for SessionRecord {
                 f.member("ts", ts)?;
                 f.member("reason", reason.as_str())
             }),
-            Self::User { ts, text } => f.object(|f| {
+            Self::User { ts, text, images } => f.object(|f| {
                 f.member("kind", "user")?;
                 f.member("ts", ts)?;
-                f.member("text", text)
+                f.member("text", text)?;
+                if !images.is_empty() {
+                    f.member("images", ImageRefsOnWire(images))?;
+                }
+                Ok(())
             }),
             Self::Assistant {
                 ts,
@@ -1084,6 +1091,35 @@ impl DisplayJson for SessionRecord {
                 f.member("text", text)
             }),
         }
+    }
+}
+
+/// The `images` array of a `user` record: one `{media_type, bytes,
+/// sha256}` object per attached image, in the order they were given.
+struct ImageRefsOnWire<'a>(&'a [ImageRef]);
+
+impl DisplayJson for ImageRefsOnWire<'_> {
+    fn fmt(&self, f: &mut JsonFormatter<'_, '_>) -> std::fmt::Result {
+        f.array(|f| {
+            for image in self.0 {
+                f.element(&ImageRefOnWire { image })?;
+            }
+            Ok(())
+        })
+    }
+}
+
+struct ImageRefOnWire<'a> {
+    image: &'a ImageRef,
+}
+
+impl DisplayJson for ImageRefOnWire<'_> {
+    fn fmt(&self, f: &mut JsonFormatter<'_, '_>) -> std::fmt::Result {
+        f.object(|f| {
+            f.member("media_type", self.image.media_type.as_str())?;
+            f.member("bytes", self.image.bytes)?;
+            f.member("sha256", self.image.sha256.as_str())
+        })
     }
 }
 
@@ -1336,7 +1372,8 @@ fn parse_session_record_line(line: &str) -> Result<Option<SessionRecord>, String
         "user" => {
             let ts = read_u64(value, "ts")?;
             let text = read_string(value, "text")?;
-            Ok(Some(SessionRecord::User { ts, text }))
+            let images = read_images(value)?;
+            Ok(Some(SessionRecord::User { ts, text, images }))
         }
         "assistant" => {
             let ts = read_u64(value, "ts")?;
@@ -1483,6 +1520,28 @@ fn read_string_array(
     Ok(out)
 }
 
+fn read_images(value: nojson::RawJsonValue<'_, '_>) -> Result<Vec<ImageRef>, String> {
+    let Some(m) = value
+        .to_member("images")
+        .map_err(|e| e.to_string())?
+        .optional()
+    else {
+        return Ok(Vec::new());
+    };
+    if m.as_raw_str().trim() == "null" {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for item in m.to_array().map_err(|e| e.to_string())? {
+        out.push(ImageRef {
+            media_type: read_string(item, "media_type")?,
+            bytes: read_u64(item, "bytes")?,
+            sha256: read_string(item, "sha256")?,
+        });
+    }
+    Ok(out)
+}
+
 fn parse_metrics_counters(
     value: nojson::RawJsonValue<'_, '_>,
 ) -> Result<Vec<(String, u64)>, String> {
@@ -1543,7 +1602,8 @@ fn parse_conversation_line(line: &str) -> Result<Option<ChatMessage>, String> {
     match kind.as_str() {
         "user" => {
             let text = read_string(value, "text")?;
-            Ok(Some(ChatMessage::User(text)))
+            let images = read_images(value)?;
+            Ok(Some(ChatMessage::User { text, images }))
         }
         "assistant" => {
             let content = read_string(value, "content")?;
@@ -1879,11 +1939,11 @@ mod tests {
     #[test]
     fn conversation_fingerprint_is_deterministic_and_window_sensitive() {
         let a = ChatMessageWithTs {
-            message: ChatMessage::User("hello".to_string()),
+            message: ChatMessage::user("hello"),
             ts: 1,
         };
         let b = ChatMessageWithTs {
-            message: ChatMessage::User("world".to_string()),
+            message: ChatMessage::user("world"),
             ts: 2,
         };
         let fp1 = conversation_fingerprint(&[a.clone(), b.clone()]);
@@ -2092,6 +2152,7 @@ mod tests {
         let record = SessionRecord::User {
             ts: 1,
             text: "hi".to_string(),
+            images: Vec::new(),
         };
         let line = nojson::Json(&record).to_string();
         assert!(parse_prompt_tokens(&line).expect("parse ok").is_none());
@@ -2142,6 +2203,7 @@ mod tests {
         let record = SessionRecord::User {
             ts: 1,
             text: "hi".to_string(),
+            images: Vec::new(),
         };
         let line = nojson::Json(&record).to_string();
         assert!(
@@ -2167,6 +2229,7 @@ mod tests {
         let other = SessionRecord::User {
             ts: 1,
             text: "hi".to_string(),
+            images: Vec::new(),
         };
         let line = nojson::Json(&other).to_string();
         assert!(
@@ -2177,16 +2240,75 @@ mod tests {
     }
 
     #[test]
+    fn user_record_without_images_omits_the_field() {
+        let record = SessionRecord::User {
+            ts: 1,
+            text: "hi".to_string(),
+            images: Vec::new(),
+        };
+        assert_eq!(
+            nojson::Json(&record).to_string(),
+            r#"{"kind":"user","ts":1,"text":"hi"}"#
+        );
+    }
+
+    #[test]
+    fn user_record_with_images_round_trips() {
+        let record = SessionRecord::User {
+            ts: 1,
+            text: "hi".to_string(),
+            images: vec![ImageRef {
+                media_type: "image/png".to_string(),
+                bytes: 42,
+                sha256: "deadbeef".to_string(),
+            }],
+        };
+        let line = nojson::Json(&record).to_string();
+        assert_eq!(
+            line,
+            r#"{"kind":"user","ts":1,"text":"hi","images":[{"media_type":"image/png","bytes":42,"sha256":"deadbeef"}]}"#
+        );
+        assert_eq!(
+            parse_session_record_line(&line).expect("parse ok"),
+            Some(record)
+        );
+    }
+
+    #[test]
+    fn conversation_message_carries_attached_images() {
+        let record = SessionRecord::User {
+            ts: 1,
+            text: "hi".to_string(),
+            images: vec![ImageRef {
+                media_type: "image/png".to_string(),
+                bytes: 42,
+                sha256: "deadbeef".to_string(),
+            }],
+        };
+        let line = nojson::Json(&record).to_string();
+        let message = parse_conversation_line(&line)
+            .expect("parse ok")
+            .expect("a user record");
+        let ChatMessage::User { text, images } = message else {
+            panic!("expected a user message");
+        };
+        assert_eq!(text, "hi");
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].sha256, "deadbeef");
+    }
+
+    #[test]
     fn parse_conversation_line_with_meta_carries_ts_for_user_records() {
         let record = SessionRecord::User {
             ts: 999,
             text: "hi".to_string(),
+            images: Vec::new(),
         };
         let line = nojson::Json(&record).to_string();
         match parse_conversation_line_with_meta(&line).expect("parse ok") {
             LineKind::Message { ts, message } => {
                 assert_eq!(ts, 999);
-                assert!(matches!(message, ChatMessage::User(_)));
+                assert!(matches!(message, ChatMessage::User { .. }));
             }
             other => panic!("expected message, got {other:?}"),
         }

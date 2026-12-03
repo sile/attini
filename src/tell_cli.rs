@@ -686,8 +686,9 @@ fn drive(
             session.append(&SessionRecord::User {
                 ts: now_unix_millis(),
                 text: text.clone(),
+                images: Vec::new(),
             })?;
-            messages.push(ChatMessage::User(text));
+            messages.push(ChatMessage::user(text));
         }
         Continuation::Approve => {
             let pendings = load_pending_or_err(session)?;
@@ -836,8 +837,9 @@ fn drive(
                 session.append(&SessionRecord::User {
                     ts: now_unix_millis(),
                     text: RESUME_NUDGE_PROMPT.to_string(),
+                    images: Vec::new(),
                 })?;
-                messages.push(ChatMessage::User(RESUME_NUDGE_PROMPT.to_string()));
+                messages.push(ChatMessage::user(RESUME_NUDGE_PROMPT));
                 continue;
             }
             if started_by_approve && empty {
@@ -1553,7 +1555,10 @@ fn render_records_prose(records: &[ChatMessageWithTs]) -> String {
     for rec in records {
         match &rec.message {
             ChatMessage::System(s) => out.push_str(&format!("[system] {}\n", s.trim())),
-            ChatMessage::User(s) => out.push_str(&format!("user: {}\n", s.trim())),
+            ChatMessage::User { text, .. } => out.push_str(&format!("user: {}\n", text.trim())),
+            ChatMessage::Images(content) => {
+                out.push_str(&format!("user: {}\n", content.text.trim()))
+            }
             ChatMessage::Assistant {
                 content,
                 tool_calls,
@@ -1620,9 +1625,13 @@ fn render_summary_block(rec: &ChatMessageWithTs) -> String {
             "[system] {}\n",
             truncate_prose(s.trim(), SUMMARY_RECORD_MAX_CHARS)
         ),
-        ChatMessage::User(s) => format!(
+        ChatMessage::User { text, .. } => format!(
             "user: {}\n",
-            truncate_prose(s.trim(), SUMMARY_RECORD_MAX_CHARS)
+            truncate_prose(text.trim(), SUMMARY_RECORD_MAX_CHARS)
+        ),
+        ChatMessage::Images(content) => format!(
+            "user: {}\n",
+            truncate_prose(content.text.trim(), SUMMARY_RECORD_MAX_CHARS)
         ),
         ChatMessage::Assistant {
             content,
@@ -1732,7 +1741,7 @@ fn run_summariser(
         system.push_str(prior);
         system.push_str("\n\n--- END PREVIOUS SUMMARY ---\n");
     }
-    let messages = vec![ChatMessage::System(system), ChatMessage::User(transcript)];
+    let messages = vec![ChatMessage::System(system), ChatMessage::user(transcript)];
     call_summariser_messages(model, messages, max_tokens)
 }
 
@@ -1809,7 +1818,7 @@ fn safe_tail_start(records: &[ChatMessageWithTs], target_keep: usize) -> usize {
 
 fn is_safe_boundary(msg: &ChatMessage) -> bool {
     match msg {
-        ChatMessage::User(_) => true,
+        ChatMessage::User { .. } => true,
         ChatMessage::Assistant { tool_calls, .. } => tool_calls.is_empty(),
         _ => false,
     }
@@ -1821,7 +1830,8 @@ fn is_safe_boundary(msg: &ChatMessage) -> bool {
 fn message_raw_char_len(msg: &ChatMessage) -> usize {
     match msg {
         ChatMessage::System(s) => s.len(),
-        ChatMessage::User(s) => s.len(),
+        ChatMessage::User { text, .. } => text.len(),
+        ChatMessage::Images(content) => content.text.len(),
         ChatMessage::Assistant {
             content,
             tool_calls,
@@ -3208,7 +3218,7 @@ mod tests {
 
     fn user(ts: u64) -> ChatMessageWithTs {
         ChatMessageWithTs {
-            message: ChatMessage::User(format!("u{ts}")),
+            message: ChatMessage::user(format!("u{ts}")),
             ts,
         }
     }
@@ -3306,7 +3316,7 @@ mod tests {
 
     #[test]
     fn is_safe_boundary_classifies_records_as_expected() {
-        assert!(is_safe_boundary(&ChatMessage::User("u".to_string())));
+        assert!(is_safe_boundary(&ChatMessage::user("u")));
         assert!(is_safe_boundary(&ChatMessage::assistant_text("a")));
         assert!(!is_safe_boundary(&ChatMessage::Assistant {
             content: String::new(),
@@ -3325,7 +3335,7 @@ mod tests {
 
     fn big_user(ts: u64, len: usize) -> ChatMessageWithTs {
         ChatMessageWithTs {
-            message: ChatMessage::User(format!("u{ts}:{}", "x".repeat(len))),
+            message: ChatMessage::user(format!("u{ts}:{}", "x".repeat(len))),
             ts,
         }
     }
@@ -4141,13 +4151,13 @@ mod tests {
         let messages = vec![
             assistant_calls(&["call_00", "call_01"]),
             tool_result("call_00"),
-            ChatMessage::User("continue".to_string()),
+            ChatMessage::user("continue"),
         ];
         let (repaired, orphans) = repair_messages(&messages);
         assert_eq!(orphans.len(), 1);
         assert_eq!(repaired.len(), 4);
         assert!(matches!(&repaired[2], ChatMessage::Tool { .. }));
-        assert!(matches!(&repaired[3], ChatMessage::User(_)));
+        assert!(matches!(&repaired[3], ChatMessage::User { .. }));
     }
 
     #[test]
@@ -4172,7 +4182,7 @@ mod tests {
         let messages = vec![
             assistant_calls(&["call_00", "call_01"]),
             tool_result("call_00"),
-            ChatMessage::User("tudukete".to_string()),
+            ChatMessage::user("tudukete"),
             tool_result("call_01"),
         ];
         let (repaired, orphans) = repair_messages(&messages);
@@ -4187,7 +4197,7 @@ mod tests {
             ChatMessage::Tool { tool_call_id, .. } => assert_eq!(tool_call_id, "call_01"),
             other => panic!("expected tool call_01, got {other:?}"),
         }
-        assert!(matches!(&repaired[3], ChatMessage::User(_)));
+        assert!(matches!(&repaired[3], ChatMessage::User { .. }));
     }
 
     #[test]
