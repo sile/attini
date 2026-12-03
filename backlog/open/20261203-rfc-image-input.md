@@ -1,0 +1,188 @@
+# RFC: let a prompt carry images, and attach them on the wire in the shape DeepSeek expects
+
+## Summary
+
+A new `attini tell` flag, `--image PATH` / `-i`, attaches an image to the
+message that invocation sends, and that user message goes on the wire as
+text plus OpenAI-shaped image parts instead of a bare string. The image is an
+ordinary file read and is guarded like one -- an in-workspace or explicitly
+granted path is read, anything else is parked for the same approval `read`
+gets -- and the only encoding attini produces is a data URL, because a URL
+image has nothing local to guard. What comes back from the model is text, as
+today: attini gains no capability for images in tool results, and no image
+tool.
+
+The motivating pairing is a drawing tool that emits a text-based image
+format (SVG, for one): its output is already half-readable, so a text model
+deals with most of it, but the judgement of what was drawn is weak from the
+markup alone, and a multimodal model's direct look at the picture is where
+that judgement comes from. attini has to be able to put the picture in front
+of the model for that to happen.
+
+## Motivation
+
+Today a `tell` prompt is a string and nothing else. `ChatMessage::User`
+carries a `String`, the session record stores it, compaction counts its
+length, and the request serialises it as `"content": "..."`. There is no
+place in any of those for bytes that are not text, so an image cannot reach
+the model at all, whatever the model can accept.
+
+The concrete case: a session in which the model writes an SVG, the human
+renders it, and the next turn asks "is this what I asked for?". With text
+only, the answer is a guess about markup. With the image attached, it is a
+look at the picture -- which is the whole reason the drawing tool was paired
+with a multimodal model in the first place.
+
+Without this, the fallback is `command` and something that prints the file as
+base64 into the tool result, which the model then cannot see as an image
+anyway, or a shell one-liner that reaches the API outside attini, which
+bypasses the permission rules and the recorded transcript both.
+
+## Design
+
+### The message type
+
+`ChatMessage::User` becomes a struct variant:
+
+```rust
+User {
+    text: String,
+    images: Vec<ImagePart>,
+}
+```
+
+with `ImagePart { media_type: String, data_base64: String }` beside it. The
+constructor `ChatMessage::user(text)` keeps every existing call site a
+one-line change and keeps the tests that build a user turn unchanged in
+meaning. `ChatMessage::User` is matched in a handful of places -- the
+compaction length and boundary helpers in `src/tell_cli.rs`, the record
+parser and writer in `src/session.rs`, the request serialiser in
+`src/sansio/deepseek.rs` -- and each of those learns about `images` in the
+same change.
+
+### The wire shape
+
+With no images, the serialiser emits the string it emits today:
+
+```json
+{"role": "user", "content": "hello"}
+```
+
+With images, it emits an array of parts, text first and images after:
+
+```json
+{"role": "user", "content": [
+  {"type": "text", "text": "hello"},
+  {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0..."}}
+]}
+```
+
+which is the OpenAI Chat Completions shape that DeepSeek's API advertises
+for image input. The two shapes differ by one `if`, so a session that never
+attaches an image sends exactly the body it sends today, and the wire tests
+that assert that string keep passing.
+
+### Reading and guarding the file
+
+`--image PATH` takes a workspace-relative or granted path, the same rule as
+`read`, evaluated by the same code. The file's bytes are read by the shell
+(the sans-I/O core never touches the filesystem), the media type is sniffed
+from the first bytes -- PNG, JPEG, GIF, WebP -- and the encoded form is a
+data URL. `--image` may repeat; each occurrence is one part.
+
+A file that is not one of those types is refused before anything is sent,
+with an error naming the flag and the path. Size is capped by a
+`IMAGE_MAX_BYTES` beside `PATCH_MAX_FILE_BYTES`, and a file over it is
+refused for the same reason a patch larger than the cap is: the cap is what
+keeps one turn's request from becoming unbounded.
+
+### What is recorded
+
+`conversation.jsonl` gains nothing new for the common case: the user record
+keeps its `text`, plus an `images` array of `{media_type, bytes, sha256}`, so
+the transcript says which image was attached without carrying a second copy
+of the bytes. The bytes live in the session directory under
+`.attini/<NAME>/images/<sha256>`, written once and reused when the same image
+is attached again. Replaying a session reads those bytes back into the
+message it builds, so a resumed session sends the same picture.
+
+## Alternatives
+
+Making the prompt itself able to name an image, as a markdown reference the
+model resolves: it needs a tool and a turn before the model sees anything,
+and it puts an image the model "decided" to look at into the transcript,
+which is a consent question attini answers by keeping image input where the
+human put it.
+
+Inlining the base64 into `conversation.jsonl`: it needs no separate image
+directory, and it is rejected because every record line becomes megabytes and
+compaction, which is line-based, has to carry them or drop them. A hash plus
+a side file keeps the transcript readable and lets the same image be attached
+twice for the price of one.
+
+`--image URL`: no local bytes means nothing for the read rule to guard, and
+the fetch happens outside the permission model that exists to keep attini
+from reaching the network unasked. Local files only keeps the guard honest.
+
+Every image in every message on every request, including the ones from
+earlier turns: the API is stateless and existing images are resent as part of
+the history anyway, since the multi-turn image conversation is the history
+replayed. The design above already does this -- the older turns carry their
+images because the session holds them -- so the alternative is really "do
+not resend", which cannot work.
+
+## Open questions
+
+Does DeepSeek's image input take a data URL or an uploaded file id, and what
+is the exact parameter name? The shape above is the OpenAI Chat Completions
+one; the DeepSeek pages have to be checked at implementation time, and
+whatever they say wins. If the API wants an upload first, the design gains a
+step in the shell -- read, upload, reference -- and the message part carries
+an id instead of a data URL; everything else (the flag, the guard, the
+session record) stands.
+
+Does the model DeepSeek serves keep taking images after the first turn, or
+must each request resend them? The API is stateless, so the client resends
+what the conversation holds, which the design already does; this is only
+worth confirming against the docs.
+
+How are multiple images on one turn ordered and labelled? Array order, no
+labels, which is also the wire array's order. If a label turns out to matter
+to the model, it is one string per part, not a redesign.
+
+## Outcome
+
+<!-- NOKORI_TODO: the one section written later, when `nokori close` moves
+this file. It stays empty while the RFC is open, this comment and all, and
+the comment is deleted in the same edit that writes the section -- which is
+the close, since `close` refuses a file whose outcome is still empty.
+
+The sections above are written before the item moves: by the time `nokori
+close` moves this file, they are written and their comments are gone.
+
+Those sections may be rewritten as long as the item is open, as often as the
+understanding changes. What they may not become is a description of work
+already done.
+
+Say whether the RFC was accepted or rejected, and why. When it is accepted,
+name the change that implements it, or the item that does, if the work happens
+somewhere else.
+
+To refer to another item, link it:
+[20261114-bug-empty-input](../closed/20261114-bug-empty-input.md). Link only an item
+that is already closed: never link one that is still open, not even as
+background. The rule is about this section and not the file: a closed item
+may not cite an open one, while an open item may cite either, so a section
+above this one may link an open item. Run `nokori explain references` for the
+paths and the rule.
+
+An accepted RFC can still be overturned later. Say so in the later item and
+cite this one; do not edit this file afterwards to follow it.
+
+Once this section is written, treat the file as closed: do not
+edit any part of it again, and append nothing later. If something turns up
+later, leave the file as it is and open a new item that cites this one and
+acts on it.
+
+Delete this comment in the same edit that writes the section, and commit both
+together with the move. -->
