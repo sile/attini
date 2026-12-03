@@ -23,14 +23,14 @@ cut if the trial turns out too big for what it is meant to measure.
 
 ## Steps
 
-- [ ] Split the message side of the change in two: `ChatMessage::User`
+- [x] Split the message side of the change in two: `ChatMessage::User`
       carries `text` and a `Vec` of image references (media type plus
       sha256), not base64 -- the bytes stay out of the message type -- and a
       new `ImagePart { media_type, data_base64 }` is the wire-only shape the
       serialiser builds from one. `ChatMessage::user(text)` is the
       constructor every existing call site and test adopts, so the change is
       one line per site.
-- [ ] Teach the serialiser the one `if`: with no images the request body's
+- [x] Teach the serialiser the one `if`: with no images the request body's
       user `content` is the string it is today, with images it is the text
       part followed by the `image_url` parts. A test asserts both bodies
       byte-for-byte, so a session that attaches no image is provably unchanged.
