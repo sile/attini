@@ -13,6 +13,14 @@ bytes are not PNG / JPEG / GIF / WebP is refused before anything is sent
 naming the flag and the path, a file over the size cap is refused the same
 way, and the `read` rule governs `--image` the way it governs `read`.
 
+The image belongs to the one invocation that passes it, like `--stdin`: no
+session directory, no state file, nothing to clear. The turn's record in
+`conversation.jsonl` keeps the `images` entries (media type, size, sha256) so
+a reader can see a picture was sent, but the bytes are not written anywhere,
+and a resumed session replays that turn as text alone. A picture that earned
+its place in the trial can be given storage by a new item; adding it to this
+one would enlarge the block that makes the flag cheap to delete.
+
 The flag is a trial of minimum scope, carried by
 [rfc-image-input](20261203-rfc-image-input.md): `--image PATH` and nothing
 else. The RFC settles the wire shape, the size cap, the omission of `detail`,
@@ -47,17 +55,17 @@ already allowed is read without asking and one it has not is asked once.
       `PATCH_MAX_FILE_BYTES`, and refuse an over-cap file with `--image` and
       the path in the error. The RFC's open question settles the number and
       the reasoning; the step carries that number into the constant.
-- [ ] Record the images in `conversation.jsonl`: the user record keeps `text`
-      and gains an `images` array of `{media_type, bytes, sha256}`, and the
-      bytes are written once to `.attini/<NAME>/images/<sha256>`. A record
-      line that names an image but whose file is missing is a read error that
-      names the hash, not a message silently sent short of its picture.
-- [ ] Fold images into the compaction side the way `text` is folded: they do
-      not count toward the length the threshold compares, and a summary that
-      covers a turn drops its images -- the RFC argues that a summary is text
-      and there is no way to summarise a picture. Replaying a session reads
-      the stored bytes back into the message it builds, so a resumed session
-      sends the same picture.
+- [ ] Record only the image references in `conversation.jsonl`: the user
+      record keeps `text` and gains an `images` array of `{media_type, bytes,
+      sha256}`. The bytes are written nowhere -- no `.attini/<NAME>/images/`.
+      Replay builds the turn as text alone, so a resumed session sends the
+      conversation without the picture it can no longer prove it has.
+- [ ] Keep the compaction side text-only for images: an image contributes
+      nothing to the length the threshold compares, and a summary that covers
+      a turn carries no image, because a summary is text and there is no way
+      to summarise a picture. This step is now only the assertion that
+      `message_raw_char_len` and `render_summary_block` already see an image
+      turn as its text.
 - [ ] Run `cargo fmt`, `cargo clippy --all-targets -D warnings`, and the
       test suite; every failure that lands here is this plan's to fix.
 
@@ -65,13 +73,18 @@ already allowed is read without asking and one it has not is asked once.
 
 The whole change is a block that can be removed as a block, which is what the
 RFC argues makes a flag the right shape for a trial: one argument, one field
-on the message type, one `if` in the serialiser, one directory under the
-session. The step to cut if this turns out bigger than the trial can carry is
-the last one that touches storage -- the session record and the replay. A
-minimal trial can attach an image to the one turn it is sent on and let a
-resumed session send the history without that picture; if the trial shows the
-picture earns its place, the storage step is a new item and the plain flag is
-left as it landed.
+on the message type, one `if` in the serialiser. Nothing is added to the
+session directory, so a trial of this shape leaves no state behind -- there
+is nothing to clean up after a bad run and nothing to migrate if the flag is
+deleted.
+
+The look-back question is settled: an image belongs to the invocation that
+passes it, so nothing carries it into the next `tell`. A shell re-runs the
+previous command line from history in one keystroke, which is the whole
+convenience a stored default would have bought, and it cannot attach a
+picture to a turn the human did not write. A `--image last`-style shortcut is
+not part of this trial: if the trial shows re-specifying the path is the real
+friction, that shortcut is its own item and `--image PATH` stays as it lands.
 
 The step order is the shape's order, not the code's: the message type and the
 serialiser come first because every later step is easier to test once a user

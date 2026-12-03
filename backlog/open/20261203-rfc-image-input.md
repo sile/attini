@@ -42,16 +42,20 @@ bypasses the permission rules and the recorded transcript both.
 
 ### The message type
 
-`ChatMessage::User` becomes a struct variant:
+`ChatMessage::User` becomes a struct variant whose images are *references*
+(media type, size, sha256), never bytes:
 
 ```rust
 User {
     text: String,
-    images: Vec<ImagePart>,
+    images: Vec<ImageRef>,
 }
 ```
 
-with `ImagePart { media_type: String, data_base64: String }` beside it. The
+`ImagePart { media_type, data_base64 }` is the wire-only shape, and
+`ChatMessage::Images(UserContent)` is the transient variant the shell builds
+from `User` just before serialising. Keeping base64 out of the stored message
+is what lets the record written to `conversation.jsonl` stay small. The
 constructor `ChatMessage::user(text)` keeps every existing call site a
 one-line change and keeps the tests that build a user turn unchanged in
 meaning. `ChatMessage::User` is matched in a handful of places -- the
@@ -59,6 +63,10 @@ compaction length and boundary helpers in `src/tell_cli.rs`, the record
 parser and writer in `src/session.rs`, the request serialiser in
 `src/sansio/deepseek.rs` -- and each of those learns about `images` in the
 same change.
+
+The split is the one this RFC settled after the first draft: bytes in the message
+would have been megabytes in memory for the whole conversation, and would have
+made "record the references, not the pixels" impossible to state in the type.
 
 ### The wire shape
 
@@ -100,11 +108,17 @@ keeps one turn's request from becoming unbounded.
 
 `conversation.jsonl` gains nothing new for the common case: the user record
 keeps its `text`, plus an `images` array of `{media_type, bytes, sha256}`, so
-the transcript says which image was attached without carrying a second copy
-of the bytes. The bytes live in the session directory under
-`.attini/<NAME>/images/<sha256>`, written once and reused when the same image
-is attached again. Replaying a session reads those bytes back into the
-message it builds, so a resumed session sends the same picture.
+the transcript says which image was attached without carrying a copy of the
+bytes. The bytes are written nowhere. `.attini/<NAME>/images/` does not
+exist, and there is no side copy and no session-side state to clear.
+
+An image therefore belongs to the one invocation that passes it, the way
+`--stdin` content does. Replaying a session builds that turn as text alone,
+so a resumed session sends the history without a picture it can no longer
+prove it has, and the model is told in the same turn only. Should the trial
+show the picture earns a place in the history, storage is a new item that
+adds it; folding it in now would enlarge the block that makes the flag cheap
+to delete, which is the property the trial is buying.
 
 ## Alternatives
 
@@ -142,9 +156,9 @@ is left is cost and reversibility. A tool touches the tool registry, its
 schema and description, the execution arm, a permission kind, the session
 record and the tests, and once the model has an image tool in its list, that
 habit is part of the transcript's behaviour; deleting it later is not
-subtracting one flag. A `--image` flag is one argument, one message field, one
-`if` in the serialiser, and one session-side directory -- a block that can be
-removed as a block.
+subtracting one flag. A `--image` flag is one argument, one message field and one
+`if` in the serialiser -- a block that can be removed as a block, and one that
+now leaves nothing behind on disk to clean up.
 
 That matters because whether image input is worth having is itself unproven.
 This is a trial, not a settled feature: the flag goes in so that the pairing
@@ -161,34 +175,47 @@ the trial measure the shortcut instead of the feature.
 
 Inlining the base64 into `conversation.jsonl`: it needs no separate image
 directory, and it is rejected because every record line becomes megabytes and
-compaction, which is line-based, has to carry them or drop them. A hash plus
-a side file keeps the transcript readable and lets the same image be attached
-twice for the price of one.
+compaction, which is line-based, has to carry them or drop them. The hash
+alone keeps the transcript readable and records that an image was there.
+
+A session-side copy under `.attini/<NAME>/images/<sha256>`, written once and
+reused on replay: rejected for this trial because it is the one part of the
+change that adds state -- a directory to create, a lifetime to define, a
+cleanup question -- and the trial is trying to measure whether attaching a
+picture at all is useful. A session that cannot resend an old picture still
+answers that question. No storage also means deleting the flag deletes
+everything it touched.
 
 `--image URL`: no local bytes means nothing for the read rule to guard, and
 the fetch happens outside the permission model that exists to keep attini
 from reaching the network unasked. Local files only keeps the guard honest.
 
 Every image in every message on every request, including the ones from
-earlier turns: the API is stateless and existing images are resent as part of
-the history anyway, since the multi-turn image conversation is the history
-replayed. The design above already does this -- the older turns carry their
-images because the session holds them -- so the alternative is really "do
-not resend", which cannot work.
+earlier turns: the API is stateless, so an image from an earlier turn would
+have to be resent as part of the history for a follow-up turn to refer to it.
+This is what a stored geometry would buy, and it is the cost this trial
+deliberately does not pay: without session-side bytes an earlier turn is
+resent as its text, so a follow-up turn that says "the left half" has no
+picture to resolve it against. The trial measures a one-turn question -- attach
+a drawing, ask about it, get an answer -- and that is exactly the case the
+no-storage design carries. Multi-turn reference to an old picture is the case
+that would justify the storage item if it proves needed.
 
 ## Open questions
 
-Should the file be re-read for every request, or is the session-side copy the
-only copy? The design has the session side keep it, like everything else the
-transcript holds, so a later turn resends the same bytes because the history
-needs them. Re-reading the path would make the picture change under the
-session when the file is rebuilt, which is the same surprise as editing a file
-after a tool result quoted it.
+Should the file be re-read for every request, or is there a session-side copy?
+Settled for this trial: neither is kept. The file is read once, on the
+invocation that names it, and no later turn sends it. That is the minimum the
+flag needs, and it removes both failure modes a copy would have -- a directory
+that grows without bound and a picture that changes under the session when the
+file is rebuilt.
 
-Should compaction keep images? No: a summary is text, so an image the summary
-covers is dropped from what is resent, and a session that needs it again
-attaches it again. Keeping images alive across a summary would mean
-summarising them too, which attini has no way to do.
+Does compaction have anything to decide about images? No, and the trial
+settles it by construction: no bytes are stored, so there is nothing for a
+summary to drop or carry. The image count of a turn is not part of the length
+the threshold compares -- `message_raw_char_len` and `render_summary_block`
+see an image turn as its `text`, which is what the plan's last step asserts
+rather than implements.
 
 Does DeepSeek's image input take a data URL or an uploaded file id, and what
 is the exact parameter name? Settled: the DeepSeek API docs describe the

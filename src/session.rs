@@ -795,8 +795,9 @@ pub enum SessionRecord {
         /// Attached images, in the order they were given. Empty for the
         /// common case, and omitted from the line when empty so an
         /// image-free record is byte-for-byte what it was before image
-        /// input existed. The bytes themselves live in
-        /// `images/<sha256>` beside the session.
+        /// input existed. Only the references are kept, never the bytes:
+        /// an image belongs to the invocation that passed it, so a
+        /// resumed session replays this turn as its text alone.
         images: Vec<ImageRef>,
     },
     Assistant {

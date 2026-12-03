@@ -33,8 +33,10 @@ pub enum ChatMessage {
         images: Vec<ImageRef>,
     },
     /// A user turn carrying images, with the bytes in hand. Built by the
-    /// shell from [`Self::User`] just before the request is serialised;
-    /// it is never stored, so a session record cannot outgrow its bytes.
+    /// shell from [`Self::User`] just before the request is serialised,
+    /// for the one invocation that passed the images; it is never
+    /// stored. A replayed turn comes back as [`Self::User`] and goes on
+    /// the wire as its text alone.
     Images(UserContent),
     Assistant {
         content: String,
@@ -47,10 +49,15 @@ pub enum ChatMessage {
 }
 
 /// A reference to one image attached to a user turn. The bytes are not
-/// here on purpose: they live in the session directory under
-/// `images/<sha256>`, and the shell reads them back into an
-/// [`ImagePart`] when the request is built. Keeping base64 out of the
-/// message type keeps the conversation the agent holds small.
+/// here on purpose: they belong to the invocation that passed the
+/// image, and are read by the shell into an [`ImagePart`] when the
+/// request is built. Keeping base64 out of the message type keeps the
+/// conversation the agent holds small.
+///
+/// A reference recorded in `conversation.jsonl` is a statement that an
+/// image was sent, not a handle to bytes that can be fetched back: an
+/// image is never written to disk, so a resumed session replays the
+/// turn as its text alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageRef {
     /// Media type sniffed from the file's leading bytes, e.g.
@@ -58,8 +65,8 @@ pub struct ImageRef {
     pub media_type: String,
     /// Size of the original (decoded) bytes, for the session record.
     pub bytes: u64,
-    /// Lowercase hex SHA-256 of the original bytes; also the name of
-    /// the file under the session's `images/` directory.
+    /// Lowercase hex SHA-256 of the original bytes, so the record says
+    /// precisely which image was sent.
     pub sha256: String,
 }
 
