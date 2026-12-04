@@ -11,7 +11,8 @@ exercised: a request built with an image serialises to the array shape, a
 request built without one serialises to the plain string, a file whose first
 bytes are not PNG / JPEG / GIF / WebP is refused before anything is sent
 naming the flag and the path, a file over the size cap is refused the same
-way, and the `read` rule governs `--image` the way it governs `read`.
+way, and an image path is read as the operator's file rather than filtered
+by the `read` rule.
 
 The image belongs to the one invocation that passes it, like `--stdin`: no
 session directory, no state file, nothing to clear. The turn's record in
@@ -24,7 +25,7 @@ one would enlarge the block that makes the flag cheap to delete.
 The flag is a trial of minimum scope, carried by
 [rfc-image-input](20261203-rfc-image-input.md): `--image PATH` and nothing
 else. The RFC settles the wire shape, the size cap, the omission of `detail`,
-and the reason the session keeps the bytes under `.attini/<NAME>/images/`.
+and the reason the image belongs to one invocation and is not stored.
 This plan assumes the RFC is accepted as written. Where a step departs from
 it, the step argues the departure, and the Notes say which step is the one to
 cut if the trial turns out too big for what it is meant to measure.
@@ -42,31 +43,31 @@ cut if the trial turns out too big for what it is meant to measure.
       user `content` is the string it is today, with images it is the text
       part followed by the `image_url` parts. A test asserts both bodies
       byte-for-byte, so a session that attaches no image is provably unchanged.
-- [ ] Add `--image PATH` / `-i`, repeatable, to `tell` and its argument
+- [x] Add `--image PATH` / `-i`, repeatable, to `tell` and its argument
       parsing in `src/main.rs`; the paths reach the shell as a list on the
       config and are resolved and read there, never in the sans-I/O core.
-- [ ] Read and guard each path in the shell: the same rule, the same
-      approval and the same code `read` uses, so a path the session has
-already allowed is read without asking and one it has not is asked once.
-      Sniff the media type from the leading bytes and refuse anything that is
-      not PNG, JPEG, GIF or WebP before a request is built, with an error
-      that names `--image` and the path.
-- [ ] Cap the file at `IMAGE_MAX_BYTES`, placed beside
+- [x] Read each path in the shell: join-and-canonicalise as `read` does, so
+      `..` and symlinks resolve the same way, but do **not** consult the
+      `read` rule -- the path is the operator's argv entry, not a model
+      choice. Sniff the media type from the leading bytes and refuse
+      anything that is not PNG, JPEG, GIF or WebP before a request is
+      built, with an error that names `--image` and the path.
+- [x] Cap the file at `IMAGE_MAX_BYTES`, placed beside
       `PATCH_MAX_FILE_BYTES`, and refuse an over-cap file with `--image` and
       the path in the error. The RFC's open question settles the number and
       the reasoning; the step carries that number into the constant.
-- [ ] Record only the image references in `conversation.jsonl`: the user
+- [x] Record only the image references in `conversation.jsonl`: the user
       record keeps `text` and gains an `images` array of `{media_type, bytes,
       sha256}`. The bytes are written nowhere -- no `.attini/<NAME>/images/`.
       Replay builds the turn as text alone, so a resumed session sends the
       conversation without the picture it can no longer prove it has.
-- [ ] Keep the compaction side text-only for images: an image contributes
+- [x] Keep the compaction side text-only for images: an image contributes
       nothing to the length the threshold compares, and a summary that covers
       a turn carries no image, because a summary is text and there is no way
       to summarise a picture. This step is now only the assertion that
       `message_raw_char_len` and `render_summary_block` already see an image
       turn as its text.
-- [ ] Run `cargo fmt`, `cargo clippy --all-targets -D warnings`, and the
+- [x] Run `cargo fmt`, `cargo clippy --all-targets -D warnings`, and the
       test suite; every failure that lands here is this plan's to fix.
 
 ## Notes
@@ -89,9 +90,21 @@ friction, that shortcut is its own item and `--image PATH` stays as it lands.
 The step order is the shape's order, not the code's: the message type and the
 serialiser come first because every later step is easier to test once a user
 turn with an image can be built and serialised in a test with no file on disk.
-The flag and the file read come after, because they are where the approval
-boundary lives and the approval boundary is the part of this change a reader
-should be able to check against the `read` code beside it.
+The flag and the file read come after, because the read is where the file is
+opened, and it is the part of this change a reader should be able to check
+against the `read` code beside it.
+
+The `read` rule is not applied to `--image`, and that is a change from this
+plan's first draft, which said "the same rule, the same approval and the same
+code `read` uses". That wording came from an implementation-cost argument --
+reusing `read`'s resolver and approval flow was less new code than a
+permission kind for images -- and it produced a flag that refuses a file the
+operator typed on their own command line. The `read` rule guards a path the
+model chose; `--image` is an argv entry the human wrote, like `--stdin`. The
+code now resolves the path with join-and-canonicalise only (shared behaviour
+with `read`, no root check), and the RFC's "Reading the file" section carries
+the reasoning. What this drops is the planned test that a path outside every
+read root is refused -- it is now read instead, which is the point.
 
 `IMAGE_MAX_BYTES` is 8 MiB of the *original* file. Base64 inflates it about
 4/3, and the DeepSeek docs put the request body at 48 MiB and a single base64

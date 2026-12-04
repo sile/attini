@@ -13,6 +13,7 @@
 
 pub mod agent;
 pub mod deepseek;
+pub mod image;
 pub mod permissions;
 pub mod safe_command;
 pub mod sse;

@@ -54,6 +54,23 @@ pub const PATCH_MAX_EDITS: usize = 20;
 /// read.
 pub const PATCH_MAX_FILE_BYTES: usize = READ_MAX_BYTES;
 
+/// Maximum bytes of one image attached to a user turn by
+/// `attini tell --image PATH`, measured on the original (decoded) file
+/// before base64. Base64 inflates by about a third and the DeepSeek
+/// request body cap is 48 MiB with a 32 MiB per-image cap, so this
+/// leaves room for a couple of images while staying far below what
+/// the service accepts; the API also downscales an image to roughly
+/// 1300x1300, so a larger original carries no more information than
+/// one at this size. The cap is attini's own guard, not a restatement
+/// of the service's limits.
+pub const IMAGE_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum number of images one user turn may carry. Not a service
+/// limit (the API accepts hundreds); a cap on what a single command
+/// line invites, since every image is cost in the request body and in
+/// the human's review of what was attached.
+pub const IMAGE_MAX_PER_TURN: usize = 8;
+
 /// A read-only tool the model can invoke while the agent is running.
 ///
 /// Semantics and per-tool limits are defined in `src/tools.rs`; this

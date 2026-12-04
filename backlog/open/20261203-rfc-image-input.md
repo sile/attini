@@ -4,13 +4,13 @@
 
 A new `attini tell` flag, `--image PATH` / `-i`, attaches an image to the
 message that invocation sends, and that user message goes on the wire as
-text plus OpenAI-shaped image parts instead of a bare string. The image is an
-ordinary file read and is guarded like one -- an in-workspace or explicitly
-granted path is read, anything else is parked for the same approval `read`
-gets -- and the only encoding attini produces is a data URL, because a URL
-image has nothing local to guard. What comes back from the model is text, as
-today: attini gains no capability for images in tool results, and no image
-tool.
+text plus OpenAI-shaped image parts instead of a bare string. The path is one
+the human typed on the command line, so it is read as the operator's file and
+is not filtered by the `read` rule, which exists to stop the model from
+opening a path it chose; the file is still checked for existence, size and a
+recognised format before anything is sent. The only encoding attini produces
+is a data URL. What comes back from the model is text, as today: attini gains
+no capability for images in tool results, and no image tool.
 
 The motivating pairing is a drawing tool that emits a text-based image
 format (SVG, for one): its output is already half-readable, so a text model
@@ -90,19 +90,32 @@ for image input. The two shapes differ by one `if`, so a session that never
 attaches an image sends exactly the body it sends today, and the wire tests
 that assert that string keep passing.
 
-### Reading and guarding the file
+### Reading the file
 
-`--image PATH` takes a workspace-relative or granted path, the same rule as
-`read`, evaluated by the same code. The file's bytes are read by the shell
-(the sans-I/O core never touches the filesystem), the media type is sniffed
-from the first bytes -- PNG, JPEG, GIF, WebP -- and the encoded form is a
-data URL. `--image` may repeat; each occurrence is one part.
+`--image PATH` names a file the human chose when they typed the command, so
+it is read as that: relative paths are joined against the workspace root and
+canonicalised exactly as `read` does (so `..` and symlinks resolve the same
+way), and the `read` rule is not consulted. The file's bytes are read by the
+shell (the sans-I/O core never touches the filesystem), the media type is
+sniffed from the first bytes -- PNG, JPEG, GIF, WebP -- and the encoded form
+is a data URL. `--image` may repeat; each occurrence is one part.
+
+Why not the `read` rule, when an earlier draft of this RFC used it? The
+`read` rule answers one question -- may the *model* open this path, given a
+path that arrived as a tool argument it chose? `--image` is not that: it is
+an argv entry the operator wrote, in the same position as `--stdin` content.
+Applying the rule would have attini refuse a file its own operator handed it
+("you have not allowed reading that place"), which nothing in the rule's
+purpose supports. The first draft reused it because a new permission kind
+looked like more change than the trial wanted to carry; that is a cost
+argument, not a reason the rule's purpose gives, and it lost to the fact that
+it makes the flag behave against the human's expressed intent.
 
 A file that is not one of those types is refused before anything is sent,
-with an error naming the flag and the path. Size is capped by a
-`IMAGE_MAX_BYTES` beside `PATCH_MAX_FILE_BYTES`, and a file over it is
-refused for the same reason a patch larger than the cap is: the cap is what
-keeps one turn's request from becoming unbounded.
+with an error naming the flag and the path, and so is a missing one. Size is
+capped by a `IMAGE_MAX_BYTES` beside `PATCH_MAX_FILE_BYTES`, and a file over
+it is refused for the same reason a patch larger than the cap is: the cap is
+what keeps one turn's request from becoming unbounded.
 
 ### What is recorded
 
@@ -133,11 +146,13 @@ needs no flag and reuses the read rule exactly. It is rejected because the
 bytes would arrive as the *result* of a call -- after the request that asked
 for it -- so a turn would be spent fetching a file the model cannot see yet,
 and a tool result is a string, which is the wrong carrier for a picture.
-There is a smaller version of this that is not rejected, and is worth
-keeping in view: the rejection is about the bytes, not about the human being
-asked. The `read` approval and `--image` should be the same prompt, so an
-image path the session has already allowed is read without asking again,
-and one it has not is asked once.
+
+The same rule on `--image` itself was considered and dropped, for the reason
+given under "Reading the file": the rule guards a model-chosen path, and
+`--image` is a human-chosen one. A first draft had the flag park a `read`
+approval when the path fell outside the read roots; that version made the
+operator ask themselves for permission, which is the part this RFC now
+rejects rather than the cost of the extra code.
 
 The alternative that is worth weighing is the opposite one: an image tool. It
 is deferred rather than rejected, and the shape is the reason. An image has to
@@ -186,9 +201,9 @@ picture at all is useful. A session that cannot resend an old picture still
 answers that question. No storage also means deleting the flag deletes
 everything it touched.
 
-`--image URL`: no local bytes means nothing for the read rule to guard, and
-the fetch happens outside the permission model that exists to keep attini
-from reaching the network unasked. Local files only keeps the guard honest.
+`--image URL`: the fetch happens outside the permission model that exists to
+keep attini from reaching the network unasked, and no local file means there
+is nothing the operator can inspect before sending. Local files only.
 
 Every image in every message on every request, including the ones from
 earlier turns: the API is stateless, so an image from an earlier turn would

@@ -11,10 +11,11 @@ use nojson::{DisplayJson, RawJson};
 use crate::curl::{self, ProgressSinks};
 use crate::permissions;
 use crate::sansio::agent::{
-    CommandError, CommandInvocation, PatchError, PatchInvocation, PatchPreview, PatchTool,
-    ReadOnlyTool, ToolExecutionError, ToolOutcome,
+    CommandError, CommandInvocation, IMAGE_MAX_BYTES, IMAGE_MAX_PER_TURN, PatchError,
+    PatchInvocation, PatchPreview, PatchTool, ReadOnlyTool, ToolExecutionError, ToolOutcome,
 };
-use crate::sansio::deepseek::{ChatMessage, ChatRequest, ToolCall, ToolDef};
+use crate::sansio::deepseek::{ChatMessage, ChatRequest, ImagePart, ImageRef, ToolCall, ToolDef};
+use crate::sansio::image::{base64_encode, sha256_hex, sniff_format};
 use crate::sansio::permissions::{
     Authorization, AutoDecision, Judgment, Rule, RuleScope, evaluate, evaluate_write,
 };
@@ -24,7 +25,7 @@ use crate::session::{
     MetricsSnapshotBody, Pending, PendingToolKind, Session, SessionRecord, TokenUsageBody,
     now_unix_millis,
 };
-use crate::tools::ToolExecutor;
+use crate::tools::{ToolExecutor, resolve_named_path};
 
 pub const EXIT_OK: u8 = 0;
 pub const EXIT_ERROR: u8 = 1;
@@ -266,6 +267,101 @@ pub struct TellConfig {
     /// [`COMPACTION_TRIGGER_TOKENS_KB`] default. Only the `tell` entry
     /// point sets this; `approve` and `compact` leave it `None`.
     pub compaction_trigger_kb: Option<u64>,
+    /// Image files attached to this turn's user message by `--image`,
+    /// in the order they were given. Resolved and read by the shell, not
+    /// the sans-I/O core; the bytes are read once, sent on the request
+    /// this invocation builds, and written nowhere. Empty for every entry
+    /// point but `tell`, and empty for a `tell` that passes no `--image`.
+    ///
+    /// The path is named by the human who typed the command, so it is
+    /// not put through the `read` rule: that rule exists to keep the
+    /// model from opening a path it chose, not to refuse a file the
+    /// operator handed over.
+    pub images: Vec<PathBuf>,
+    /// The references and bytes for [`Self::images`], in the same order,
+    /// filled by [`run`] before the turn begins, so the loop can build
+    /// the request without touching the filesystem and a refused image
+    /// fails before any record is written. Both empty when no image is
+    /// attached.
+    pub image_parts: (Vec<ImageRef>, Vec<ImagePart>),
+}
+
+/// Read one `--image PATH` and describe it twice: as an [`ImageRef`]
+/// (media type, size, sha256) for the session record, and as an
+/// [`ImagePart`] (the base64 bytes) for the request.
+///
+/// The path is the human's, not the model's, so it is resolved with
+/// [`resolve_named_path`] and the `read` rule is not consulted. A `read`
+/// rule answers "may the model open this?" -- a path that arrived as a
+/// `tool` argument. `--image` arrives as an argv entry the operator
+/// typed, like `--stdin`, so putting it through the same rule would have
+/// attini reject a file the operator explicitly asked to attach, which
+/// nothing in the rule's purpose supports. The relative-path and
+/// canonicalisation behaviour is shared with `read`, so `..` and
+/// symlinks resolve the same way; only the root check is dropped. The
+/// reasons are in the RFC's "What is recorded" alternatives and in the
+/// plan's Notes -- the short version is that reusing `read` here was an
+/// implementation-cost argument, not one the rule's purpose made.
+///
+/// The size cap is checked against the file's metadata before a byte is
+/// read, so an over-cap file is refused without loading it.
+fn read_image(workspace_root: &Path, path: &Path) -> Result<(ImageRef, ImagePart), String> {
+    let shown = path.display().to_string();
+    let resolved = resolve_named_path(workspace_root, &shown)
+        .map_err(|e| format!("--image {shown}: {}", e.message()))?;
+    let metadata = std::fs::metadata(&resolved).map_err(|e| format!("--image {shown}: {e}"))?;
+    if metadata.is_dir() {
+        return Err(format!("--image {shown}: is a directory"));
+    }
+    if metadata.len() > IMAGE_MAX_BYTES as u64 {
+        return Err(format!(
+            "--image {shown}: {} bytes exceeds the {IMAGE_MAX_BYTES} byte limit",
+            metadata.len()
+        ));
+    }
+    let bytes = std::fs::read(&resolved).map_err(|e| format!("--image {shown}: {e}"))?;
+    // Sniff from the leading bytes, not the file name: the media type the
+    // service reads is the one in the `data:` URL, so a file with the wrong
+    // extension is described by what it holds and a file the service would
+    // reject is refused here, naming the path.
+    let Some(format) = sniff_format(&bytes) else {
+        return Err(format!(
+            "--image {shown}: not a PNG, JPEG, GIF or WebP image \
+             (the leading bytes match none of those formats)"
+        ));
+    };
+    let image_ref = ImageRef {
+        media_type: format.media_type().to_string(),
+        bytes: bytes.len() as u64,
+        sha256: sha256_hex(&bytes),
+    };
+    let part = ImagePart {
+        media_type: format.media_type().to_string(),
+        data_base64: base64_encode(&bytes),
+    };
+    Ok((image_ref, part))
+}
+
+/// Read every `--image` for this turn, in the order the flags were given,
+/// and return the references to record and the parts to send.
+fn read_images(
+    workspace_root: &Path,
+    paths: &[PathBuf],
+) -> io::Result<(Vec<ImageRef>, Vec<ImagePart>)> {
+    if paths.len() > IMAGE_MAX_PER_TURN {
+        return Err(io::Error::other(format!(
+            "--image given {} times; at most {IMAGE_MAX_PER_TURN} images per turn",
+            paths.len()
+        )));
+    }
+    let mut refs = Vec::with_capacity(paths.len());
+    let mut parts = Vec::with_capacity(paths.len());
+    for path in paths {
+        let (image_ref, part) = read_image(workspace_root, path).map_err(io::Error::other)?;
+        refs.push(image_ref);
+        parts.push(part);
+    }
+    Ok((refs, parts))
 }
 
 /// Default `command` tool timeout in seconds, used when neither
@@ -308,7 +404,16 @@ pub struct RateLimit {
 
 pub enum Continuation {
     /// A fresh user prompt for this invocation.
-    Prompt(String),
+    ///
+    /// The pictures this one turn carries come from `TellConfig::images`,
+    /// read by [`run`] under the `read` rule before the turn begins, and
+    /// are recorded, by reference only, in the user record; a turn that
+    /// attaches none is the plain string it has always been. Keeping the
+    /// bytes on the config rather than on this variant leaves the
+    /// continuation a description of *what to do* rather than of the wire
+    /// shape, and lets the one-off `RESUME_PROMPT` a pending-free approve
+    /// synthesises stay image-free without a special case.
+    Prompt { text: String },
     /// Resume a stopped session: approve the pending tool call in the
     /// session's `pending.json` if there is one; otherwise re-issue the
     /// identical request when the previous invocation ended in a
@@ -392,6 +497,15 @@ pub fn run(cfg: TellConfig, cont: Continuation) -> io::Result<TellOutcome> {
     let mut executor =
         ToolExecutor::new(&cfg.workspace_root, Vec::new(), cfg.session_name.clone())?;
     refresh_executor_permissions(&mut executor, &cfg)?;
+
+    // Read the `--image` files now, before the turn begins and before any
+    // request is built, so a refused image is a clean error with nothing
+    // written: an over-cap file or a non-image stops here rather than
+    // after an invocation record. The path is the human's `--image`
+    // argument, so it is not filtered by the `read` rule (see
+    // `read_image`); the executor is built above for the turn itself and
+    // is not consulted here.
+    cfg.image_parts = read_images(&cfg.workspace_root, &cfg.images)?;
 
     let start_ts = now_unix_millis();
     session.append(&SessionRecord::InvocationStart {
@@ -575,7 +689,9 @@ fn normalise_pending_free_approve(last: Option<InvocationEndReason>) -> Continua
     if last == Some(InvocationEndReason::TransportError) {
         Continuation::Retry
     } else {
-        Continuation::Prompt(resume_prompt_for(last).to_string())
+        Continuation::Prompt {
+            text: resume_prompt_for(last).to_string(),
+        }
     }
 }
 
@@ -592,7 +708,7 @@ fn normalise_pending_free_approve(last: Option<InvocationEndReason>) -> Continua
 /// indistinguishable from a `tell`. Pure so the rule can be unit-tested
 /// without a session.
 fn runs_pre_prompt_compaction(cont: &Continuation) -> bool {
-    matches!(cont, Continuation::Prompt(_))
+    matches!(cont, Continuation::Prompt { .. })
 }
 
 fn drive(
@@ -657,7 +773,7 @@ fn drive(
         )?;
     }
 
-    let is_prompt = matches!(cont, Continuation::Prompt(_));
+    let is_prompt = matches!(cont, Continuation::Prompt { .. });
     let is_retry = matches!(cont, Continuation::Retry);
     let is_approve = matches!(cont, Continuation::Approve);
 
@@ -682,13 +798,24 @@ fn drive(
     }
 
     match cont {
-        Continuation::Prompt(text) => {
+        Continuation::Prompt { text } => {
+            let (images, parts) = &cfg.image_parts;
+            // The record keeps the references (media type, size, sha256)
+            // and not the bytes: a reader can see that a picture was
+            // sent, and which one, while the session directory stays
+            // free of image data. A resumed session replays the turn as
+            // its text alone, which is why the record may name an image
+            // the session can no longer produce.
             session.append(&SessionRecord::User {
                 ts: now_unix_millis(),
                 text: text.clone(),
-                images: Vec::new(),
+                images: images.clone(),
             })?;
-            messages.push(ChatMessage::user(text));
+            // Substitute the bytes this invocation read for the refs. The
+            // parts are not on the `Continuation` because they are wire
+            // shape, not conversation: the loop holds them for exactly
+            // as long as the request being built.
+            messages.push(ChatMessage::with_images(text, images, parts));
         }
         Continuation::Approve => {
             let pendings = load_pending_or_err(session)?;
@@ -3763,6 +3890,8 @@ mod tests {
             command_timeout_seconds: None,
             compaction_trigger_kb: None,
             follow_session_model: false,
+            images: Vec::new(),
+            image_parts: (Vec::new(), Vec::new()),
         }
     }
 
@@ -3770,6 +3899,65 @@ mod tests {
     /// couple of fields; callers override via `..`-style mutation.
     fn test_config() -> TellConfig {
         gate_config(1, None, None)
+    }
+
+    /// The eight-byte PNG signature plus a few filler bytes: enough for
+    /// [`sniff_format`] to name the format, and not a decodable picture,
+    /// which nothing here needs.
+    const TINY_PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "attini-tell-image-{tag}-{}-{}",
+                std::process::id(),
+                now_unix_millis()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn read_image_opens_a_path_outside_the_workspace_root() {
+        // The point of `--image` not consulting the read rule: a file the
+        // operator names is read even when it is nowhere the model could
+        // open. The workspace root here is an empty temp dir and the file
+        // sits in a sibling, so a `read`-rule check would refuse it.
+        let workspace = TempDir::new("ws");
+        let elsewhere = TempDir::new("file");
+        let png = elsewhere.path().join("pic.png");
+        std::fs::write(&png, TINY_PNG).unwrap();
+
+        let (image_ref, part) = read_image(workspace.path(), &png).unwrap();
+        assert_eq!(image_ref.media_type, "image/png");
+        assert_eq!(image_ref.bytes, TINY_PNG.len() as u64);
+        assert_eq!(part.media_type, "image/png");
+        assert_eq!(part.data_base64, base64_encode(TINY_PNG));
+    }
+
+    #[test]
+    fn read_image_refuses_a_file_that_is_not_an_image() {
+        let workspace = TempDir::new("ws");
+        let text = workspace.path().join("notes.txt");
+        std::fs::write(&text, b"hello, not a picture").unwrap();
+
+        let err = read_image(workspace.path(), &text).unwrap_err();
+        assert!(err.contains("--image"), "{err}");
+        assert!(err.contains("notes.txt"), "{err}");
+        assert!(err.contains("not a PNG, JPEG, GIF or WebP"), "{err}");
     }
 
     #[test]
@@ -4277,7 +4465,7 @@ mod tests {
         ] {
             let cont = normalise_pending_free_approve(last);
             match cont {
-                Continuation::Prompt(text) => assert_eq!(text, RESUME_PROMPT),
+                Continuation::Prompt { text, .. } => assert_eq!(text, RESUME_PROMPT),
                 Continuation::Retry => panic!("expected Prompt for {last:?}, got Retry"),
                 Continuation::Approve => {
                     panic!("expected Prompt for {last:?}, got Approve")
@@ -4295,7 +4483,7 @@ mod tests {
         // no longer the bare `RESUME_PROMPT`.
         let cont = normalise_pending_free_approve(Some(InvocationEndReason::MaxTurns));
         match cont {
-            Continuation::Prompt(text) => {
+            Continuation::Prompt { text, .. } => {
                 assert_eq!(text, resume_prompt_for(Some(InvocationEndReason::MaxTurns)));
                 assert_ne!(text, RESUME_PROMPT);
                 assert!(text.contains("turn limit"));
@@ -4311,9 +4499,9 @@ mod tests {
 
     #[test]
     fn pre_prompt_compaction_runs_only_for_a_fresh_prompt() {
-        assert!(runs_pre_prompt_compaction(&Continuation::Prompt(
-            "hello".to_string()
-        )));
+        assert!(runs_pre_prompt_compaction(&Continuation::Prompt {
+            text: "hello".to_string(),
+        }));
         assert!(!runs_pre_prompt_compaction(&Continuation::Approve));
         assert!(!runs_pre_prompt_compaction(&Continuation::Retry));
     }
@@ -4326,10 +4514,56 @@ mod tests {
         // trigger a summariser call. This pins the invariant from
         // docs/design/compaction.md: compaction never fires on `--approve`.
         let normalised = normalise_pending_free_approve(Some(InvocationEndReason::Error));
-        assert!(matches!(normalised, Continuation::Prompt(_)));
+        assert!(matches!(normalised, Continuation::Prompt { .. }));
         // The gate is evaluated on the pre-normalisation `Approve`, so even
         // though the normalised form is a `Prompt`, compaction must not run.
         assert!(!runs_pre_prompt_compaction(&Continuation::Approve));
+    }
+
+    // -------------------------------------------------------------
+    // images are text-only for compaction and summarising
+    // -------------------------------------------------------------
+
+    fn one_image_part() -> ImagePart {
+        ImagePart {
+            media_type: "image/png".to_string(),
+            // Deliberately long: if a byte count ever leaked into the
+            // length or the prose, these tests would see it.
+            data_base64: "A".repeat(10_000),
+        }
+    }
+
+    #[test]
+    fn an_image_contributes_only_its_text_to_the_length_budget() {
+        // A ten-thousand-byte image must weigh the same as the same turn
+        // with no image. The retained-tail budget is a prose heuristic,
+        // and base64 is not prose; counting it would let one picture push
+        // a summary earlier than the conversation warrants.
+        let with_image = ChatMessage::Images(crate::sansio::deepseek::UserContent {
+            text: "look".to_string(),
+            images: vec![one_image_part()],
+        });
+        assert_eq!(
+            message_raw_char_len(&with_image),
+            message_raw_char_len(&ChatMessage::user("look"))
+        );
+    }
+
+    #[test]
+    fn a_summary_transcript_carries_the_text_and_not_the_image() {
+        // A summary is prose, and there is no way to summarise a picture:
+        // the transcript the summariser sees is the turn's text alone.
+        let record = ChatMessageWithTs {
+            ts: 1,
+            message: ChatMessage::Images(crate::sansio::deepseek::UserContent {
+                text: "what is this?".to_string(),
+                images: vec![one_image_part()],
+            }),
+        };
+        let prose = render_records_prose(std::slice::from_ref(&record));
+        assert_eq!(prose.trim_end(), "user: what is this?");
+        assert!(!prose.contains("base64"));
+        assert!(!prose.contains(&"A".repeat(64)));
     }
 
     // -------------------------------------------------------------

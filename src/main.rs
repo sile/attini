@@ -1,4 +1,5 @@
 use std::io::{IsTerminal, Read};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use attini::session_cmd;
@@ -309,6 +310,24 @@ fn try_run_tell(args: &mut noargs::RawArgs) -> Result<CommandOutcome, RunError> 
         .take(args)
         .present_and_then(|o| o.value().parse::<u64>())?;
 
+    // `--image` is repeatable: calling `take` in a loop collects every
+    // occurrence in order, which is the shape `noargs`'s own
+    // `examples/arrays.rs` documents for a same-name option. The order
+    // is the order the user wrote the flags in, and it is the order the
+    // images reach the model.
+    let mut images: Vec<PathBuf> = Vec::new();
+    let image_opt = noargs::opt("image").short('i').ty("PATH").doc(
+        "Attach an image file (PNG, JPEG, GIF or WebP, up to 8 MiB) to this turn's user \
+             message. Repeatable. The path is read under the same `read` rules as the `read` \
+             tool; the bytes are sent once and stored nowhere.",
+    );
+    while let Some(o) = image_opt
+        .take(args)
+        .present_and_then(|o| o.value().parse::<PathBuf>())?
+    {
+        images.push(o);
+    }
+
     let use_stdin = noargs::flag("stdin")
         .short('I')
         .doc(
@@ -350,7 +369,7 @@ fn try_run_tell(args: &mut noargs::RawArgs) -> Result<CommandOutcome, RunError> 
     } else {
         p
     };
-    let cont = Continuation::Prompt(p);
+    let cont = Continuation::Prompt { text: p };
 
     let authorization = attini::sansio::permissions::Authorization::PerTool;
 
@@ -371,6 +390,8 @@ fn try_run_tell(args: &mut noargs::RawArgs) -> Result<CommandOutcome, RunError> 
         command_timeout_seconds,
         compaction_trigger_kb,
         follow_session_model: false,
+        images,
+        image_parts: (Vec::new(), Vec::new()),
     };
     match tell_cli::run(cfg, cont).map_err(|e| RunError::Runtime(e.to_string()))? {
         tell_cli::TellOutcome::Exit(code) => Ok(CommandOutcome::Exit(code)),
@@ -492,6 +513,10 @@ fn try_run_approve(args: &mut noargs::RawArgs) -> Result<CommandOutcome, RunErro
         command_timeout_seconds,
         compaction_trigger_kb: None,
         follow_session_model: true,
+        // `approve` resumes a session and never attaches a new image: the
+        // image would belong to a turn that is not being written here.
+        images: Vec::new(),
+        image_parts: (Vec::new(), Vec::new()),
     };
     match tell_cli::run(cfg, Continuation::Approve).map_err(|e| RunError::Runtime(e.to_string()))? {
         tell_cli::TellOutcome::Exit(code) => Ok(CommandOutcome::Exit(code)),

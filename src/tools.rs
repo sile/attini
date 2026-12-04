@@ -1103,7 +1103,7 @@ fn resolve_for_patch(root: &Path, rel: &str) -> Result<PathBuf, ToolExecutionErr
 /// Patch (write) resolution lives in `resolve_for_patch`, which accepts
 /// any canonicalisable path and lets `check_patch_write` decide whether
 /// an outside target parks for approval.
-fn resolve_within_any(
+pub(crate) fn resolve_within_any(
     workspace_root: &Path,
     extra_read_roots: &[PathBuf],
     input: &str,
@@ -1126,6 +1126,31 @@ fn resolve_within_any(
         }
     }
     Err(ToolExecutionError::OutsideWorkspace)
+}
+
+/// Resolver for a path the human named on the command line, which is
+/// not subject to the read rules.
+///
+/// The read rule exists to stop the *model* from choosing a path and
+/// opening it. A path given to `attini tell --image` was chosen by the
+/// human who typed the command, so the same rule would have attini
+/// refuse a file its own operator handed it. Only the mechanical part of
+/// `resolve_within_any` is kept -- join a relative path against the
+/// workspace root and canonicalise, so `..` and symlinks are resolved
+/// the same way -- and the root check is dropped.
+pub(crate) fn resolve_named_path(
+    workspace_root: &Path,
+    input: &str,
+) -> Result<PathBuf, ToolExecutionError> {
+    let input_path = Path::new(input);
+    let candidate = if input_path.is_absolute() {
+        input_path.to_path_buf()
+    } else {
+        workspace_root.join(input_path)
+    };
+    candidate
+        .canonicalize()
+        .map_err(|e| ToolExecutionError::IoError(format!("{input}: {e}")))
 }
 
 enum WalkOutcome {

@@ -113,6 +113,33 @@ impl ChatMessage {
             images: Vec::new(),
         }
     }
+
+    /// A user turn that carries images: `refs` are the references the
+    /// conversation holds and the session records, `parts` are the bytes
+    /// this invocation read, in the same order. With no refs this is
+    /// exactly [`Self::user`], so a turn that attaches nothing serialises
+    /// as the plain string it always did -- the substitution cannot change
+    /// a request that had no images to begin with.
+    ///
+    /// Returns [`Self::User`] or [`Self::Images`] rather than failing when
+    /// the two lists differ in length: the shell builds both from one list
+    /// of paths, so a mismatch is a bug in the shell, and the debug
+    /// assertion here catches it without giving the constructor a `Result`
+    /// every caller has to unwrap.
+    pub fn with_images(text: impl Into<String>, refs: &[ImageRef], parts: &[ImagePart]) -> Self {
+        debug_assert_eq!(
+            refs.len(),
+            parts.len(),
+            "every ImageRef must have the ImagePart read for it"
+        );
+        if parts.is_empty() {
+            return Self::user(text);
+        }
+        Self::Images(UserContent {
+            text: text.into(),
+            images: parts.to_vec(),
+        })
+    }
 }
 
 /// A single tool invocation requested by the model.
@@ -738,6 +765,40 @@ mod tests {
         assert_eq!(
             Json(&msg).to_string(),
             r#"{"role":"user","content":[{"type":"text","text":"compare"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAA"}},{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,BBB"}}]}"#
+        );
+    }
+
+    #[test]
+    fn with_images_with_no_parts_is_the_plain_string_turn() {
+        // The substitution cannot change a request that attached nothing:
+        // an empty part list returns `User`, whose serialised form is the
+        // same byte-for-byte string as `ChatMessage::user`. This is what
+        // makes "a session that never attaches an image sends the body it
+        // sent before" true by construction rather than by inspection.
+        let msg = ChatMessage::with_images("hello", &[], &[]);
+        assert_eq!(msg, ChatMessage::user("hello"));
+        assert_eq!(
+            Json(&msg).to_string(),
+            r#"{"role":"user","content":"hello"}"#
+        );
+    }
+
+    #[test]
+    fn with_images_substitutes_the_parts_it_is_given() {
+        let image_ref = ImageRef {
+            media_type: "image/png".to_string(),
+            bytes: 4,
+            sha256: "deadbeef".to_string(),
+        };
+        let part = ImagePart {
+            media_type: "image/png".to_string(),
+            data_base64: "iVBORw0".to_string(),
+        };
+        let msg =
+            ChatMessage::with_images("what is this?", std::slice::from_ref(&image_ref), &[part]);
+        assert_eq!(
+            Json(&msg).to_string(),
+            r#"{"role":"user","content":[{"type":"text","text":"what is this?"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0"}}]}"#
         );
     }
 
