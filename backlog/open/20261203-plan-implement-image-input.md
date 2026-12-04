@@ -23,7 +23,7 @@ its place in the trial can be given storage by a new item; adding it to this
 one would enlarge the block that makes the flag cheap to delete.
 
 The flag is a trial of minimum scope, carried by
-[rfc-image-input](20261203-rfc-image-input.md): `--image PATH` and nothing
+[rfc-image-input](../closed/20261203-rfc-image-input.md): `--image PATH` and nothing
 else. The RFC settles the wire shape, the size cap, the omission of `detail`,
 and the reason the image belongs to one invocation and is not stored.
 This plan assumes the RFC is accepted as written. Where a step departs from
@@ -117,40 +117,14 @@ measures.
 
 ## Outcome
 
-<!-- NOKORI_TODO: the one section written later, when `nokori close` moves
-this file. It stays empty while the plan is open, this comment and all, and
-the comment is deleted in the same edit that writes the section -- which is
-the close, since `close` refuses a file whose outcome is still empty.
+All eight steps ran; none were dropped, including the record and compaction
+steps the Notes named as the cut candidates -- nothing here needed a session
+directory, so they came down to an `images` array on the user record and the
+assertion that an image turn is measured as its text. Carried out by `8a47a5a`
+("Add `tell --image`, and read a named path without the read rule").
 
-The sections above are written before the item moves: by the time `nokori
-close` moves this file, they are written and their comments are gone.
-
-Those sections may be rewritten as long as the item is open, as often as the
-understanding changes. What they may not become is a description of work
-already done.
-
-Say which steps ran, which did not, and why the ones that did not were left
-out. Name the change that carried the plan out, or the item that did, when
-the work happened somewhere else.
-
-To refer to another item, link it:
-[20261114-bug-empty-input](../closed/20261114-bug-empty-input.md). Link only an item
-that is already closed: never link one that is still open, not even as
-background. The rule is about this section and not the file: a closed item
-may not cite an open one, while an open item may cite either, so a section
-above this one may link an open item. Run `nokori explain references` for the
-paths and the rule.
-
-An unchecked box in a closed plan means the step was decided against, not
-forgotten: `close` does not refuse a plan with steps left, so this section is
-where the decision is recorded. A plan that stops partway through and should
-be picked up again is not closed -- it stays in `backlog/open/` with the
-unchecked boxes showing where it stopped.
-
-Once this section is written, treat the file as closed: do not
-edit any part of it again, and append nothing later. If something turns up
-later, leave the file as it is and open a new item that cites this one and
-acts on it.
-
-Delete this comment in the same edit that writes the section, and commit both
-together with the move. -->
+Two things changed while the plan ran, both recorded above rather than here:
+the image belongs to one invocation and nothing is stored, so the storage
+steps were removed before they were reached; and step 4 no longer applies the
+`read` rule to `--image`, because that rule guards a path the model chose and
+`--image` is an argv entry the human typed.
