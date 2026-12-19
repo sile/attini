@@ -1,4 +1,4 @@
-//! Top-level session inspection subcommands (status / ask).
+//! Top-level session inspection subcommands (status / ask / last).
 //! Session data lives under `.attini/<NAME>/`; attini
 //! keeps no abstraction over it, so reading `conversation.jsonl` is done
 //! directly on the filesystem.
@@ -11,7 +11,7 @@ use nojson::{DisplayJson, Json, JsonFormatter, RawJson};
 
 use crate::session::{
     ConversationSummary, LockStatus, PendingSummary, SessionPaths, inspect_lock,
-    read_pending_summary, scan_conversation, session_paths,
+    load_last_turn_reply, read_pending_summary, scan_conversation, session_paths,
 };
 use crate::tell_cli;
 
@@ -112,6 +112,62 @@ fn print_summary(s: &ConversationSummary) {
         (Some(ts), Some(kind)) => println!("  last_record: ts={ts} kind={kind}"),
         _ => println!("  last_record: (none)"),
     }
+}
+
+/// Prefix of the one line `attini last` prints when the session
+/// stopped on a permission request. The rest of the line is the
+/// request's recorded preview (or, for a pending older than the
+/// preview field, its function name and arguments).
+pub const LAST_WAITING_FOR_APPROVAL: &str = "waiting for approval: ";
+
+/// Render the approval requests a stopped session is waiting on:
+/// one line per pending call, as `<prefix><preview>`. A pending
+/// call with an empty preview falls back to the function name so
+/// the human still sees what is being asked.
+fn render_waiting_lines(pending: &[PendingSummary]) -> Vec<String> {
+    pending
+        .iter()
+        .map(|p| {
+            let body = if p.preview.is_empty() {
+                format!("{} (call_id {})", p.function_name, p.call_id)
+            } else {
+                p.preview.clone()
+            };
+            format!("{LAST_WAITING_FOR_APPROVAL}{body}")
+        })
+        .collect()
+}
+
+/// Print the end of a session: the `assistant` records that
+/// followed the last `user` record, or -- when the session stopped
+/// on a permission request -- the request(s) it is waiting on.
+///
+/// Read-only: no model, no write to `conversation.jsonl` or
+/// `pending.json`, no `LOCK`. Records are read in full (no summary
+/// cutoff), because the last turn is the end of the file as
+/// written.
+pub fn run_last(name: &str) -> io::Result<()> {
+    let paths = session_paths(name)?;
+    if !paths.dir.try_exists()? {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("session {name:?} not found ({})", paths.dir.display()),
+        ));
+    }
+    let pending = read_pending_summary(&paths.pending)?.unwrap_or_default();
+    if !pending.is_empty() {
+        for line in render_waiting_lines(&pending) {
+            println!("{line}");
+        }
+        return Ok(());
+    }
+    let reply = load_last_turn_reply(&paths.conversation)?;
+    if reply.is_empty() {
+        println!("session {name:?}: no reply yet");
+        return Ok(());
+    }
+    println!("{}", reply.join("\n\n"));
+    Ok(())
 }
 
 /// Read-only model summary of a session's current state. Never
@@ -835,8 +891,173 @@ mod tests {
         assert!(render_prior_ask_context(&[]).is_none());
     }
 
+    // ---- `attini last` -----------------------------------------
+
+    fn last_tempdir(name: &str) -> std::path::PathBuf {
+        let base =
+            std::env::temp_dir().join(format!("attini-last-test-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("create tempdir");
+        base
+    }
+
+    #[test]
+    fn last_reply_is_assistant_text_after_the_last_user_record() {
+        let dir = last_tempdir("turn");
+        let path = dir.join("conversation.jsonl");
+        write_lines(
+            &path,
+            &[
+                // Orphan assistant before any user: not part of a turn.
+                r#"{"kind":"assistant","ts":1,"content":"orphan","tool_calls":[]}"#,
+                r#"{"kind":"user","ts":2,"text":"first prompt"}"#,
+                r#"{"kind":"assistant","ts":3,"content":"first reply","tool_calls":[]}"#,
+                r#"{"kind":"invocation_end","ts":4,"reason":"completed"}"#,
+                r#"{"kind":"user","ts":5,"text":"second prompt"}"#,
+                r#"{"kind":"assistant","ts":6,"content":"working on it","tool_calls":[{"id":"c1","function":{"name":"read","arguments":"{}"}}]}"#,
+                r#"{"kind":"tool","ts":7,"call_id":"c1","content":"tool output"}"#,
+                r#"{"kind":"assistant","ts":8,"content":"done","tool_calls":[]}"#,
+            ],
+        );
+        let reply = crate::session::load_last_turn_reply(&path).expect("load");
+        assert_eq!(reply, vec!["working on it".to_string(), "done".to_string()]);
+    }
+
+    #[test]
+    fn last_reply_skips_empty_assistant_records() {
+        let dir = last_tempdir("empty");
+        let path = dir.join("conversation.jsonl");
+        write_lines(
+            &path,
+            &[
+                r#"{"kind":"user","ts":1,"text":"go"}"#,
+                r#"{"kind":"assistant","ts":2,"content":"","tool_calls":[{"id":"c1","function":{"name":"list","arguments":"{}"}}]}"#,
+                r#"{"kind":"assistant","ts":3,"content":"here","tool_calls":[]}"#,
+            ],
+        );
+        let reply = crate::session::load_last_turn_reply(&path).expect("load");
+        assert_eq!(reply, vec!["here".to_string()]);
+    }
+
+    #[test]
+    fn last_reply_drops_orphan_assistant_records_before_the_first_user() {
+        let dir = last_tempdir("orphan");
+        let path = dir.join("conversation.jsonl");
+        write_lines(
+            &path,
+            &[r#"{"kind":"assistant","ts":1,"content":"orphan","tool_calls":[]}"#],
+        );
+        assert!(
+            crate::session::load_last_turn_reply(&path)
+                .expect("load")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn last_reply_is_empty_when_user_has_no_reply() {
+        let dir = last_tempdir("noreply");
+        let path = dir.join("conversation.jsonl");
+        write_lines(
+            &path,
+            &[
+                r#"{"kind":"user","ts":1,"text":"go"}"#,
+                r#"{"kind":"invocation_end","ts":2,"reason":"error"}"#,
+            ],
+        );
+        assert!(
+            crate::session::load_last_turn_reply(&path)
+                .expect("load")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn last_reply_after_approval_returns_the_same_turn() {
+        let dir = last_tempdir("resume");
+        let path = dir.join("conversation.jsonl");
+        write_lines(
+            &path,
+            &[
+                r#"{"kind":"user","ts":1,"text":"go"}"#,
+                r#"{"kind":"assistant","ts":2,"content":"running tests","tool_calls":[{"id":"c1","function":{"name":"command","arguments":"{}"}}]}"#,
+            ],
+        );
+        assert_eq!(
+            crate::session::load_last_turn_reply(&path).expect("load"),
+            vec!["running tests".to_string()]
+        );
+        // Approving the pending call appends the decision, the tool
+        // result and the model's next record, and clears
+        // `pending.json` -- no new `user` record is written, so it is
+        // still the same turn.
+        append_lines(
+            &path,
+            &[
+                r#"{"kind":"tool_approval","ts":3,"call_id":"c1","decision":"approve"}"#,
+                r#"{"kind":"tool","ts":4,"call_id":"c1","content":"test result"}"#,
+                r#"{"kind":"assistant","ts":5,"content":"all green","tool_calls":[]}"#,
+            ],
+        );
+        assert_eq!(
+            crate::session::load_last_turn_reply(&path).expect("load"),
+            vec!["running tests".to_string(), "all green".to_string()]
+        );
+    }
+
+    #[test]
+    fn last_reply_missing_file_is_empty() {
+        let dir = last_tempdir("missing");
+        let path = dir.join("nope.jsonl");
+        assert!(
+            crate::session::load_last_turn_reply(&path)
+                .expect("load")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn waiting_lines_carry_preview_or_fall_back_to_function() {
+        let pending = vec![
+            PendingSummary {
+                call_id: "c1".to_string(),
+                tool_kind: crate::session::PendingToolKind::Command,
+                function_name: "command".to_string(),
+                preview: "command preview: cargo test".to_string(),
+                ts: 1,
+            },
+            PendingSummary {
+                call_id: "c2".to_string(),
+                tool_kind: crate::session::PendingToolKind::Patch,
+                function_name: "patch".to_string(),
+                preview: String::new(),
+                ts: 2,
+            },
+        ];
+        let lines = render_waiting_lines(&pending);
+        assert_eq!(
+            lines,
+            vec![
+                "waiting for approval: command preview: cargo test".to_string(),
+                "waiting for approval: patch (call_id c2)".to_string(),
+            ]
+        );
+    }
+
     fn write_lines(path: &Path, lines: &[&str]) {
         let mut f = File::create(path).expect("create");
+        for l in lines {
+            f.write_all(l.as_bytes()).expect("write");
+            f.write_all(b"\n").expect("newline");
+        }
+        f.sync_all().expect("sync");
+    }
+
+    fn append_lines(path: &Path, lines: &[&str]) {
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .expect("open append");
         for l in lines {
             f.write_all(l.as_bytes()).expect("write");
             f.write_all(b"\n").expect("newline");

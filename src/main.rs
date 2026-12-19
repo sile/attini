@@ -187,6 +187,17 @@ fn run() -> Result<RunOutcome, RunError> {
             return Ok(RunOutcome::Ok);
         }
     }
+    match try_run_last(&mut args)? {
+        CommandOutcome::NotHandled => {}
+        CommandOutcome::Done => return Ok(RunOutcome::Ok),
+        CommandOutcome::Exit(exit) => return Ok(RunOutcome::Exit(exit)),
+        CommandOutcome::Help => {
+            if let Some(help) = args.finish()? {
+                print!("{help}");
+            }
+            return Ok(RunOutcome::Ok);
+        }
+    }
     match try_run_status(&mut args)? {
         CommandOutcome::NotHandled => {}
         CommandOutcome::Done => return Ok(RunOutcome::Ok),
@@ -633,6 +644,30 @@ fn parse_session_tool_call_max(raw: &str) -> Result<Option<usize>, RunError> {
         ));
     }
     Ok(Some(n))
+}
+
+fn try_run_last(args: &mut noargs::RawArgs) -> Result<CommandOutcome, RunError> {
+    if !noargs::cmd("last")
+        .doc("Print the end of one session: the model's reply to the last prompt, or the approval it stopped on.")
+        .take(args)
+        .is_present()
+    {
+        return Ok(CommandOutcome::NotHandled);
+    }
+    let name: String = noargs::opt("session")
+        .short('s')
+        .ty("NAME")
+        .doc("Session name; directory is .attini/<NAME>/")
+        .default("main")
+        .env(SESSION_ENV)
+        .take(args)
+        .then(|o| o.value().parse())?;
+    if args.metadata().help_mode {
+        return Ok(CommandOutcome::Help);
+    }
+    check_unconsumed_args(args)?;
+    session_cmd::run_last(&name).map_err(|e| RunError::Runtime(e.to_string()))?;
+    Ok(CommandOutcome::Done)
 }
 
 fn try_run_status(args: &mut noargs::RawArgs) -> Result<CommandOutcome, RunError> {

@@ -357,6 +357,57 @@ pub fn read_chat_message_with_ts(path: &Path, all: bool) -> io::Result<Vec<ChatM
 // Path resolution (LOCK not acquired, directory not created)
 // -------------------------------------------------------------------
 
+/// Return the `assistant` records that follow the last `user` record
+/// in `path`, as plain text, with no summary cutoff applied.
+///
+/// The last turn is the last `user` record plus everything after it,
+/// so this is what the model last said in reply. `assistant` records
+/// before the first `user` record belong to no turn and are not
+/// returned. `tool`, `tool_approval`, `summary` and bookkeeping
+/// records are skipped, as are tool calls (only the assistant's prose
+/// is returned). Empty assistant contents are skipped. A missing
+/// conversation file yields an empty vector.
+pub fn load_last_turn_reply(path: &Path) -> io::Result<Vec<String>> {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut reply: Vec<String> = Vec::new();
+    let mut seen_user = false;
+    for (i, line) in BufReader::new(file).lines().enumerate() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        match parse_conversation_line_with_meta(&line) {
+            Ok(LineKind::Message {
+                message: ChatMessage::User { .. },
+                ..
+            }) => {
+                seen_user = true;
+                reply.clear();
+            }
+            Ok(LineKind::Message {
+                message: ChatMessage::Assistant { content, .. },
+                ..
+            }) if seen_user => {
+                if !content.is_empty() {
+                    reply.push(content);
+                }
+            }
+            Ok(LineKind::Message { .. } | LineKind::Summary { .. } | LineKind::Other) => {}
+            Err(e) => {
+                return Err(io::Error::other(format!(
+                    "malformed conversation record at line {}: {e}",
+                    i + 1
+                )));
+            }
+        }
+    }
+    Ok(reply)
+}
+
 /// Absolute paths for a session's on-disk artifacts. Computed
 /// without touching the filesystem so read-only commands can use
 /// these without side effects.

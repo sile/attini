@@ -314,6 +314,7 @@ tedious. None of them acquire the session `LOCK` or write to the conversation lo
 ```sh
 attini status   -s NAME [--json]   # lock + summary + pending calls + aggregate metrics
 attini ask      -s NAME [QUESTION] # ask the model to summarise the current state
+attini last     -s NAME            # the model's reply to the last prompt (or the pending approval)
 ```
 
 There is no manual `prune`: `conversation.jsonl` is append-only, but once it grows
@@ -447,6 +448,24 @@ reset: ...)` note is printed).
 ```sh
 attini ask -s main
 attini ask -s main "What is the model currently working on?"
+```
+
+## Last turn (read-only)
+
+`attini last [-s NAME]` prints the end of a session: the `assistant` records that
+followed the last `user` record, as plain text -- the model's reply, with no prompt,
+no tool calls and no tool results. When the session stopped on a permission request it
+prints that request instead (`waiting for approval: ...`), because a stopped session
+has no reply to show. Nothing is run and nothing is written.
+
+It reads the recorded turns themselves rather than a model's summary, so it is the
+way to see what was said before approving, continuing or starting over -- in particular
+for a session that stopped when the machine or process restarted. It is also the
+sending half of a hand-off between sessions:
+
+```sh
+attini last -s main
+attini -s main last | (cd ../other-repo && attini tell --stdin "Continue.")
 ```
 
 ## Environment variables
