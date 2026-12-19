@@ -7,7 +7,13 @@ readme = "README.md"
 categories = ["command-line-utilities", "development-tools"]
 license = "MIT"
 edition = "2024"
-rust-version = "1.93"
+include = [
+    "/Cargo.toml",
+    "/LICENSE",
+    "/README.md",
+    "/src/**/*.rs",
+    "/tests/**/*.rs",
+]
 
 [dependencies]
 libc = "0.2"
