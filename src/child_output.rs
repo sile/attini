@@ -89,7 +89,7 @@ pub struct ChildOutput {
 ///
 /// When `timeout` is `Some`, the child is started in its own process
 /// group (`setpgid`) and a watchdog kills that group (SIGTERM, then
-/// SIGKILL after [`KILL_GRACE`]) once the cap elapses. `None` runs
+/// SIGKILL after a one-second grace period) once the cap elapses. `None` runs
 /// without a cap. Pipes are always drained to EOF, so accumulation
 /// stays bounded by [`COMMAND_MAX_STREAM_BYTES`] regardless.
 #[expect(

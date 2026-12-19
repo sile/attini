@@ -233,9 +233,8 @@ pub struct TellConfig {
     /// `None` disables the check.
     pub session_tool_call_max: Option<usize>,
     /// How side-effecting tool calls are authorized in this
-    /// invocation. `plan run` supplies
-    /// [`Authorization::ApprovedPlan`]; every other entry point uses
-    /// the default `PerTool`.
+    /// invocation. The field is carried through to the tool dispatch
+    /// and is the default `PerTool` everywhere today.
     pub authorization: Authorization,
     /// Sampling temperature for model calls. `None` uses the request
     /// default (`Some(0.0)`, deterministic code editing); `Some(t)`
@@ -440,7 +439,7 @@ pub enum Continuation {
 /// [`resume_prompt_for`], which picks a reason-specific message.
 pub const RESUME_PROMPT: &str = "Continue from where you left off.";
 
-/// Firmer continuation appended by the empty-resume guard in [`drive`]
+/// Firmer continuation appended by the empty-resume guard in `drive`
 /// when an `attini approve` is answered with no content and no tool
 /// calls. It states explicitly that the previous turn was interrupted
 /// mid-task and that the model must resume it, because a bare
