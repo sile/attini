@@ -1,16 +1,18 @@
 # Working across multiple repositories
 
-**Status:** Guidance. There is no special feature here — this is how to use
-the existing commands when a task spans more than one git repo.
+**Status:** Guidance. This is how to use the existing commands when a task spans
+more than one git repo. There is no model tool for it; the one command that
+helps is the read-only `attini last`.
 
 ## The situation
 
 `attini tell` runs with a **single workspace per session**. A session in repo
 B cannot see the context a session in repo A produced; the gap is *context
-handoff across repos*. attini deliberately has no tool for this (see the
+handoff across repos*. attini deliberately has no model tool for this (see the
 "Cross-repo handoff" entry in
 [`docs/design/intentionally-not-supported.md`](../design/intentionally-not-supported.md)).
-What follows is the zero-code recipe that covers the need.
+What follows is the zero-code recipe that covers the need, plus the pipe that
+prints what repo A's session last said.
 
 ## The recipe: scratchpad relay
 
@@ -33,7 +35,24 @@ What follows is the zero-code recipe that covers the need.
      directly.
 3. **In repo B**, `read` the relay file (or just use the pasted text). Done.
 
-## Why there is no dedicated feature
+## Piping the end of a session
+
+`attini last` prints the model's reply to the last prompt of a session, read
+from `.attini/<NAME>/conversation.jsonl` with no model and nothing written. So
+the same hand-off can be a pipe instead of a copy-and-paste:
+
+```shell
+attini -s main last | (cd ../noflate && attini tell --stdin \
+    "Here is what we settled in the other repo. Continue.")
+```
+
+A session that stopped on an approval request prints that request instead of a
+reply (`waiting for approval: ...`), so restarting an interrupted session in
+another terminal starts from what it was waiting on. No limit is applied: the
+printed text is exactly one turn, and the receiving side decides whether it is
+too large.
+
+## Why there is no handoff tool
 
 A first-class design was explored and set aside: a model tool that writes a
 structured handoff into the target repo's `.attini/handoffs/`, auto-detected on
