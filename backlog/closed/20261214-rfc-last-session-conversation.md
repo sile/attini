@@ -264,7 +264,21 @@ human chose.
 
 ## Outcome
 
-<!-- NOKORI_TODO: the one section written later, when `nokori close` moves
-this file. It stays empty while the RFC is open, this comment and all, and
-the comment is deleted in the same edit that writes the section -- which is
-the close, since `close` refuses a file whose outcome is still empty. -->
+Accepted, and implemented by commit `5daaf3c` ("feat: add `attini last` to
+print the end of a session").
+
+`attini last [--session NAME]` is a third session subcommand beside `status`
+and `ask`, in `src/session_cmd.rs` and dispatched from `src/main.rs`. It reads
+`.attini/<NAME>/conversation.jsonl` through a new read-only helper,
+`load_last_turn_reply` in `src/session.rs`, which parses the file without
+taking the session lock and returns the `assistant` prose after the last
+`user` record; its tests sit in the `session_cmd` module.
+
+Two points settled while it was open, both already reflected above: the
+output shows the pending request when a session stopped on one, since a
+stopped session has no reply to print; and the bare command prints the last
+turn rather than the whole record.
+
+Not touched by this change: `docs/guides/cross-repo-handoff.md` still says
+there is no feature for crossing repositories, which was true of hand-off
+before this and is a guide to update separately.
