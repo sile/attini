@@ -1,39 +1,37 @@
-# RFC: `attini last` -- look back at a session's conversation from the shell
+# RFC: `attini last` -- look back at the end of a session from the shell
 
 ## Summary
 
-The subject is *looking back at a conversation from outside* -- reading a
-session's visible turns as plain text from the shell. The hand-off from one
-session to a `tell` run in another repository is one use of that, the one that
-motivated it, but it is not the definition; the item is the printing half,
-and the receiving half (`tell --stdin`) already exists.
+The subject is *looking back at a session from outside*: showing, from the
+shell, the end of a session that stopped or was left alone -- what the model
+last said, and what it was asking for when it stopped on an approval. The
+clearest occasion is resuming work after a machine or process restart; the
+hand-off to a `tell` run in another repository is a second use of the same
+print.
 
 A new subcommand, `attini last` (session-scoped like `status` and `ask`),
-prints the last assistant turn of a session -- the model's reply, without the
-human's prompt, tool calls or their results -- as plain text. It is a
-read-only view of records that are already on disk: a human looking at what happened,
-the way `git log` is a human looking at a repository's history.
-
-It prints the end of the session -- the assistant's reply to the last user
-turn, and, when the session stopped without one, the state that stopped it
-(a pending approval request) -- and nothing more:
+prints that end as plain text: the `assistant` records that followed the last
+`user` record -- the model's reply, with no prompt, no tool calls and no tool
+results -- or, when the session stopped on a permission request, the request
+it is waiting on. It reads records already on disk, with no model and
+nothing written, the way `git log` reads a repository's history.
 
 ```shell
 attini last
 ```
 
-So handing work to another session becomes a pipe instead of a copy-and-paste:
+It takes no count and no flag but `--session`; more selectors (`N`, `--since`,
+`--json`) are deferred until a caller asks for them. So handing work to
+another session becomes a pipe instead of a copy-and-paste:
 
 ```shell
 attini -s main last | (cd ../noflate && attini tell --stdin \
     "Here is what we settled in the other repo. Continue.")
 ```
 
-Nothing about permissions changes: the conversation is printed by the human's
-own shell, from a session the human already owns, to a process the human
-starts. The receiving `tell` runs its own permission rules, in its own
-workspace, exactly as it does today. The item is about giving looking back a
-command, not about relaxing a boundary.
+Nothing about permissions changes: the print is the human's own read of a
+session they own, to a process they start, and the receiving `tell` runs its
+own rules in its own workspace.
 
 ## Motivation
 
@@ -98,39 +96,28 @@ already reached for it. It prints in timestamp order:
   do. It is the one piece of state a reply would have carried had the model
   been allowed to say it.
 
-The output is the assistant side only: each `assistant` record's content,
-separated by a blank line. There is no `assistant:` prefix -- with only one
-voice in the output there is nobody to tell it apart from. The human's own
-prompt is not echoed back -- the human wrote it and knows it, and what is
-being looked back at is what the model said. A user turn's images appear in
-the output never: they belong to the prompt, not the reply, and only the
-references (media type, size, sha256) exist in the record anyway.
+The output has one voice, the model's: each `assistant` record's content,
+separated by a blank line, with no `assistant:` prefix. The human's prompt is
+not echoed back -- the human wrote it and knows it -- and a user turn's images
+never appear: they belong to the prompt, not the reply, and only references
+(media type, size, sha256) exist in the record anyway.
 
 ```text
 It is a diagram of ...
 ```
 
-A stopped session has no reply to print for that turn, so the pending request
-is what the last line is. It is the same state `attini status` counts, shown
-in the form the human needs to act on it:
+A stopped session has no reply for that turn, so the pending request is what
+is printed instead -- the same state `attini status` counts, in the form the
+human needs to act on it:
 
 ```text
 waiting for approval: run `cargo test` in /work/repo
 ```
 
-What the last turn is, and why only its assistant side is printed, is in
-"What a turn is" below.
-
-The output is plain text and nothing else: a machine-readable form is
-something to add when a caller that wants one exists, not something to guess
-at now.
-
-Selectors were considered and left out for now, each to be added when it is
-needed rather than ahead of that: a count (the last few turns), `--since
-TS`, and `--json`, because the consumer today is a terminal and then `tell
---stdin`, and both take text. Leaving them out keeps the first version to the
-one question it was asked and makes them plain additions to a `git log`-shaped
-command that would not change the shape of this design.
+What the last turn is is in "What a turn is" below. The output is plain text
+and nothing else: `--json`, `--since TS` and a count are left out for now
+because the consumer today is a terminal and then `tell --stdin` and both take
+text; each is a plain addition to a `git log`-shaped command later.
 
 ### What is not printed
 
@@ -167,7 +154,7 @@ way a pasted paragraph never did.
 
 This is the part that makes the item worth an RFC rather than a bug, and it is
 about the hand-off, not about `last` on its own: printing your own session's
-turns to your own terminal asks nobody anything.
+record to your own terminal asks nobody anything.
 
 A session's `conversation.jsonl` records what the model asked and what it was
 allowed to do, including the paths it read and wrote and the commands it ran.
@@ -191,13 +178,11 @@ So the design keeps the permission model where it is: no `session` rule, no
 `last` permission kind, and no check that the receiving workspace permits
 what the sending one did.
 
-That leaves the narrower question the alternative section argues: should
-`last` refuse to print a session whose grants the human did not just
-reaffirm? The answer here is no, for the reason in 1: the tool prints what its
-invoker can already read. A permission system that stops a person from reading
-their own record is not protecting the model, it is protecting the person from
-themselves at the cost of the feature, and the feature is a convenience for
-the person.
+That leaves the narrower question: should `last` refuse to print a session
+whose grants the human did not just reaffirm? No, for the reason in 1: the
+tool prints what its invoker can already read. Stopping a person from reading
+their own record protects nobody -- it costs the feature to protect the person
+from themselves.
 
 ### Where it lives
 
@@ -211,11 +196,9 @@ is untouched, because printing a conversation is all I/O. The command is in
 
 An option on `tell`, `--from-session OTHER`, that pulls the other session's
 turns into this prompt: it skips the pipe but makes `tell` read a second
-session directory, which means `tell` would have to know which rules of the
-other session apply to what it reads and how to represent the boundary in its
-own prompt -- the permission question the section above just answered by
-keeping the two apart. The one-process form is the one that needs no such
-question.
+session directory, so `tell` would have to know which rules of the other
+session apply to what it reads and how to show that boundary in its own
+prompt. The pipe keeps the two apart and needs no such question.
 
 Nothing at all, and keep `cat conversation.jsonl`: rejected. The file is
 JSONL with records for tool calls, results, approvals, token usage and
@@ -251,39 +234,33 @@ knowing how the model sliced the conversation, and the last turn is the last
 `user` record with what followed it. `assistant` records before the first
 `user` record answer nothing the reader asked and are not part of any turn.
 
+## Decided
+
+The name was settled at `last` against the alternatives `show`, `resume`,
+`log` and `tail`:
+
+- **`last`** -- says "what was said last". A stopped session has no last reply,
+  only a pending request, so the word is a little narrow; the output still
+  shows what it was asking, and `last` is short and says the thing the
+  command is asked for.
+- **`show`** -- covered the stopped case best, but is generic where `last`
+  says the end.
+- **`resume`** -- describes the occasion, not the command: it reads like a verb
+  that continues the session, and this command only reads. Rejected.
+- **`log`** -- the `git log` register, but a bare `log` normally means the
+  whole history, not the end.
+- **`tail`** -- reaches for a JSONL file, but `tail` is a byte/line window and
+  this is the last turn.
+
+A first version takes no selector at all: a count, `--since` and `--json` can
+be added later, and the command name and shape do not depend on them.
+
 ## Open questions
 
 How much can be printed before the receiving request is too large? That is
-the receiving side's problem, and a count is the knob once it exists: `last`
-has no cap of its own, because a cap here would silently drop the oldest turn
-when the newer ones are the ones the human chose.
-
-Which name? The subject is now the end of a session, including the session a
-machine restart left stopped half-way -- the case that makes the command
-worth having. It only *reads*, it is about the *end* of the session, and it
-must not promise the model's answer (so not `ask`).
-
-- **`last`** (chosen) -- says "what was said last". A stopped session has no
-  last reply, only a pending request, so the word is a little narrow; the
-  output still shows what it was asking, and `last` is short and says the
-  thing the command is asked for.
-- **`show`** -- covered the stopped case (nothing about the last reply) and
-  was the closest alternative, but it is generic where `last` says the end.
-- **`resume`** -- describes the occasion (coming back to a stopped session)
-  but not the command; reading `resume` where a verb that continues the
-  session is expected misleads. Rejected.
-- **`log`** -- `git log` is the read of history from the shell, the register
-  this command is in; but a bare `log` normally means the whole history, not
-  the end.
-- **`tail`** -- what the human reaches for on a JSONL file, but `tail` is a
-  byte/line window and this is the last turn.
-
-Nothing in the command shape (session-scoped, prints text, no model) depends
-on the name; the name is closed at `last`.
-
-No selector is taken at all in the first version: a count, `--since` and
-`--json` are left out for now, as above. An option can be added afterwards if
-it turns out to be wanted; the command name and shape do not depend on one.
+the receiving side's problem: `last` has no cap of its own, because a cap
+would silently drop the oldest turn when the newer ones are the ones the
+human chose.
 
 ## Outcome
 
