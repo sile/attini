@@ -1,12 +1,20 @@
-# RFC: let one session carry its conversation into a `tell` run elsewhere
+# RFC: `attini log` -- look back at a session's conversation from the shell
 
 ## Summary
 
+The subject is *looking back at a conversation from outside* -- reading a
+session's visible turns as plain text from the shell. The hand-off from one
+session to a `tell` run in another repository is one use of that, the one that
+motivated it, but it is not the definition; the item is the printing half,
+and the receiving half (`tell --stdin`) already exists.
+
 A new subcommand, `attini log` (session-scoped like `status` and `ask`),
 prints the visible turns of a session -- human prompts and assistant replies,
-without tool calls or their results -- as plain text. That text is what a
-`tell --stdin` run in another repository consumes, so handing work between two
-sessions becomes a pipe instead of a copy-and-paste:
+without tool calls or their results -- as plain text. It is a read-only view
+of records that are already on disk, at the same distance from the session as
+`git log` is from a repository: a human looking at what happened.
+
+So handing work to another session becomes a pipe instead of a copy-and-paste:
 
 ```shell
 attini -s main log --last 3 | (cd ../noflate && attini tell --stdin \
@@ -16,30 +24,36 @@ attini -s main log --last 3 | (cd ../noflate && attini tell --stdin \
 Nothing about permissions changes: the log is printed by the human's
 own shell, from a session the human already owns, to a process the human
 starts. The receiving `tell` runs its own permission rules, in its own
-workspace, exactly as it does today. The item is about giving the hand-off a
-fitting form, not about relaxing a boundary.
+workspace, exactly as it does today. The item is about giving looking back a
+command, not about relaxing a boundary.
 
 ## Motivation
 
-The two sessions are paired -- a library and its replacement -- and work moves
-between them. A finding on one side is a premise on the other: "the header
-format must be byte-identical under a window of 15 bits, here is why", and the
-other session needs to know it before it can decide anything.
+The reason this item exists is *looking back*. A session's history sits in
+`.attini/<NAME>/conversation.jsonl` and there is no command that shows it.
+`attini status` is counts and lock state; `attini ask` is a model's summary.
+To see what was actually said, you open the JSONL and decode it by hand -- and
+the record carries tool calls, tool results, approvals, token counts and
+compaction summaries mixed in with the turns, so the conversation is not even
+the obvious part of the file.
 
-Today that hand-off is a human selecting text in one terminal, copying it, and
-pasting it into the next `tell` prompt. It is repeated often enough to be
-annoying, and it is lossy in a way that is hard to see: the pasted text is the
-assistant's prose with the tool calls and results removed by the human's
-judgement, so what the other session is told is a paraphrase of what was said,
-and nobody can tell afterwards which lines came from the log and which
-were the human's framing.
+The hand-off between sessions is the occasion that makes this urgent, not the
+scope. Two sessions are paired -- a library and its replacement -- and a
+finding on one side is a premise on the other: "the header format must be
+byte-identical under a window of 15 bits, here is why". Today it is done by
+selecting text in one terminal, copying it, and pasting it into the next
+`tell` prompt. That is repeated often enough to be annoying, and it is lossy
+in a way that is hard to see: the pasted text is the assistant's prose with
+the tool calls and results removed by the human's judgement, so what the
+other session is told is a paraphrase of what was said, and nobody can tell
+afterwards which lines came from the log and which were the human's framing.
 
 `attini tell --stdin` already exists and takes text until EOF, so the receiving
-half is solved. What is missing is the printing half: there is no way to get a
-session's conversation out as text without opening `conversation.jsonl` and
-decoding it by hand. `attini ask` will summarise a session, but a summary is a
-model's compression of the conversation rather than the conversation, which is
-exactly the thing the hand-off wants to keep.
+half is solved. What is missing is the printing half, and that half is not
+tied to the hand-off: `attini log` is worth having whether or not anyone pipes
+it somewhere. `attini ask` will summarise a session, but a summary is a model's
+compression of the conversation rather than the conversation, and looking at
+the record yourself should not need a model.
 
 ## Design
 
@@ -50,8 +64,9 @@ attini log [--session NAME] [--last N]
 ```
 
 It is a third session subcommand beside `status` and `ask`, reading
-`.attini/<NAME>/conversation.jsonl` and writing to stdout. It prints in
-timestamp order:
+`.attini/<NAME>/conversation.jsonl` and writing to stdout. Its job is to be
+`git log` for a session: the same read of history from the shell, nothing
+written, nothing run, no model. It prints in timestamp order:
 
 - every `user` record, as its `text` (and, when it carries images, a line
   naming them by media type and sha256, never the bytes);
@@ -64,14 +79,14 @@ message being restructured into a format it has to be taught.
 
 `--last N` keeps the most recent `N` user turns plus the assistant turns that
 followed them. Without it, the whole session is printed. The output is plain
-text and nothing else: the command exists to feed a pipe, and a
-machine-readable form is something to add when a caller that wants one exists,
-not something to guess at now.
+text and nothing else: a machine-readable form is something to add when a
+caller that wants one exists, not something to guess at now.
 
 Two options were considered and left out for now, each to be added when it is
 needed rather than ahead of that: `--since TS`, because `--last N` covers the
-hand-off that motivated the item, and `--json`, because the only consumer
-today is `tell --stdin` and it takes text.
+common case, and `--json`, because the consumer today is a terminal and
+then `tell --stdin`, and both take text. Both are ordinary additions to a
+`git log`-shaped command and neither would change the shape of this design.
 
 ### What is not printed
 
@@ -84,10 +99,11 @@ The command is read-only and does not touch the model.
   log from carrying a secret a command happened to print.
 - Summaries are omitted. A compaction summary is the model's own text and
   already part of the history the other side is being handed; the receiving
-  session can summarise for itself.
+  session can summarise for itself. A person reading the log is in the same
+  position: they want the turns, not the model's digest of its own turns.
 - Pending approvals and invocation boundaries are omitted. They are state, not
-  conversation, and crossing them into another session is what this RFC is
-  deliberately not doing.
+  conversation, and they are not part of looking back; the ones that matter
+  to the session in hand are what `attini status` prints.
 
 ### What the receiving end does
 
@@ -100,7 +116,9 @@ pasted paragraph never did.
 
 ### The permission question
 
-This is the part that makes the item worth an RFC rather than a bug.
+This is the part that makes the item worth an RFC rather than a bug, and it is
+about the hand-off, not about `log` on its own: printing your own session's
+turns to your own terminal asks nobody anything.
 
 A session's `conversation.jsonl` records what the model asked and what it was
 allowed to do, including the paths it read and wrote and the commands it ran.
@@ -122,7 +140,7 @@ that from being a permission-model change:
 
 So the design keeps the permission model where it is: no `session` rule, no
 `log` permission kind, and no check that the receiving workspace permits
-what the sending one did. That intent is the explicit non-goal below.
+what the sending one did.
 
 That leaves the narrower question the alternative section argues: should
 `log` refuse to print a session whose grants the human did not just
@@ -150,6 +168,11 @@ own prompt -- the permission question the section above just answered by
 keeping the two apart. The one-process form is the one that needs no such
 question.
 
+Nothing at all, and keep `cat conversation.jsonl`: rejected. The file is
+JSONL with records for tool calls, results, approvals, token usage and
+summaries; the conversation is a subset of it, and reading it by hand is the
+thing this item exists to stop.
+
 A `tell --last` that attaches the previous turn's text: closer to the
 copy-paste it replaces, but it only ever carries one turn, hides the choice of
 what was carried, and does not help when the hand-off is the last five minutes
@@ -157,9 +180,9 @@ of work. `attini log --last N` is the general version of the same idea, and
 the human can still choose to pipe one turn.
 
 Letting `read` open `conversation.jsonl` and letting the model pick which
-lines to relay: the model would then decide what crosses the boundary, and
-the session record becomes a path the model can be asked to read. That is the
-permission model change this RFC is against: the conversation should cross
+lines to relay: the model would then decide what is worth looking at, and the
+session record becomes a path the model can be asked to read. That is the
+permission model change this RFC is against: the conversation should be seen
 because the human asked for it, not because a model chose to look at the log.
 
 Writing the log to a file and having the other side `read` it: it needs
@@ -167,20 +190,28 @@ a place to write and a cleanup, and the pipe is the same bytes with neither.
 
 ## Open questions
 
-Should the output include the human prompts, the assistant replies, or both?
-Both. A hand-off that carries only replies loses the question that made the
-reply mean something, and a hand-off that carries only prompts loses the
-answer.
-
-What is the unit of `--last N`? User turns, with the assistant turns after the
-last kept user turn included. A user turn is what a human typed, and it is
-the only boundary a reader can count without knowing how the model sliced the
-conversation.
+What is a turn, for `--last` to count? A `user` record, and any `assistant`
+records between it and the next `user` record belong to that turn. This is the
+only boundary a reader can count without knowing how the model sliced the
+conversation. Assistant records before the first `user` record belong to no
+turn; they are kept when the whole session is printed and dropped by
+`--last`, because they answer nothing the reader asked.
 
 How much can be printed before the receiving request is too large? That is
 the receiving side's problem, and `--last` is the knob: `log` has no
 cap of its own, because a cap here would silently drop the oldest turn when
 the newer ones are the ones the human chose.
+
+Should the command be called `tail` rather than `log`? The slug
+(`20261214-rfc-log-session-conversation`) names the subject, not the command,
+so the name is still open. `log` reads as a write, not a read -- but `git log`
+is the read of a log, and that is the register the command is in. `tail` is
+what the human reaches for on a JSONL file, but `tail` usually means a
+byte/line window, and this prints "the last N turns", not lines. Decision
+pending.
+
+Should `--last N` be the only form, or should a bare `--tail` (no N) exist?
+The RFC currently says `--last N` only.
 
 ## Outcome
 
