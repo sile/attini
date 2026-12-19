@@ -9,13 +9,14 @@ motivated it, but it is not the definition; the item is the printing half,
 and the receiving half (`tell --stdin`) already exists.
 
 A new subcommand, `attini last` (session-scoped like `status` and `ask`),
-prints the visible turns of a session -- human prompts and assistant replies,
-without tool calls or their results -- as plain text. It is a read-only view
-of records that are already on disk: a human looking at what happened,
+prints the last assistant turn of a session -- the model's reply, without the
+human's prompt, tool calls or their results -- as plain text. It is a
+read-only view of records that are already on disk: a human looking at what happened,
 the way `git log` is a human looking at a repository's history.
 
-It prints the last turn -- one human prompt and the assistant's reply (or
-replies) to it -- and nothing more:
+It prints the end of the session -- the assistant's reply to the last user
+turn, and, when the session stopped without one, the state that stopped it
+(a pending approval request) -- and nothing more:
 
 ```shell
 attini last
@@ -43,6 +44,17 @@ To see what was actually said, you open the JSONL and decode it by hand -- and
 the record carries tool calls, tool results, approvals, token counts and
 compaction summaries mixed in with the turns, so the conversation is not even
 the obvious part of the file.
+
+The clearest case is the session that had to stop half-way: it ended on an
+approval request, the human came back later (or in another terminal), and
+what it was asking for is somewhere in the record. Looking back is how the
+human checks what happened before deciding whether to approve, continue, or
+start over -- and seeing that it was interrupted and where, not only the last
+reply, is what makes that decision possible. The natural place this happens is
+the restart of the actual machine or process: the session was not stopped by
+anything the human did, and when it is started back up there is no terminal
+history of it left. A command that prints the end of the session is what makes
+resuming after such a restart practical.
 
 The hand-off between sessions is the occasion that makes this urgent, not the
 scope. Two sessions are paired -- a library and its replacement -- and a
@@ -75,19 +87,39 @@ It is a third session subcommand beside `status` and `ask`, reading
 `.attini/<NAME>/conversation.jsonl` and writing to stdout. Its job is to be
 `git log` for a session: the same read of history from the shell, nothing
 written, nothing run, no model. It takes no count: the command is a view of
-the last turn, and a selector would only be meaningful once someone has
+what was last said, and a selector would only be meaningful once someone has
 already reached for it. It prints in timestamp order:
 
-- every `user` record, as its `text` (and, when it carries images, a line
-  naming them by media type and sha256, never the bytes);
-- every `assistant` record, as its content;
-- nothing for tool calls or tool results.
+- every `assistant` record of the last turn, as its content;
+- no `user` record, so no prompt and no image;
+- nothing for tool calls or tool results;
+- when the session stopped on a permission request, that request, as the
+  state it stopped in: what is waiting for approval, and what it was asked to
+  do. It is the one piece of state a reply would have carried had the model
+  been allowed to say it.
 
-Each turn is prefixed with who spoke (`user:` / `assistant:`) and separated by
-a blank line, so the receiving model can tell the two apart without the
-message being restructured into a format it has to be taught.
+The output is the assistant side only: each `assistant` record's content,
+separated by a blank line. There is no `assistant:` prefix -- with only one
+voice in the output there is nobody to tell it apart from. The human's own
+prompt is not echoed back -- the human wrote it and knows it, and what is
+being looked back at is what the model said. A user turn's images appear in
+the output never: they belong to the prompt, not the reply, and only the
+references (media type, size, sha256) exist in the record anyway.
 
-What it prints is the last turn -- see "What a turn is" below.
+```text
+It is a diagram of ...
+```
+
+A stopped session has no reply to print for that turn, so the pending request
+is what the last line is. It is the same state `attini status` counts, shown
+in the form the human needs to act on it:
+
+```text
+waiting for approval: run `cargo test` in /work/repo
+```
+
+What the last turn is, and why only its assistant side is printed, is in
+"What a turn is" below.
 
 The output is plain text and nothing else: a machine-readable form is
 something to add when a caller that wants one exists, not something to guess
@@ -113,9 +145,14 @@ The command is read-only and does not touch the model.
   already part of the history the other side is being handed; the receiving
   session can summarise for itself. A person reading the turns is in the same
   position: they want the turns, not the model's digest of its own turns.
-- Pending approvals and invocation boundaries are omitted. They are state, not
-  conversation, and they are not part of looking back; the ones that matter
-  to the session in hand are what `attini status` prints.
+- The human's prompts are omitted. They are the input the reply answers, not
+  the reply; the human wrote them and has them, and `user` records are not
+  printed at all -- nor are the images attached to one.
+- Invocation boundaries (`InvocationStart` / `InvocationEnd`) are omitted.
+  They are bookkeeping, not conversation, and what they say about the session
+  is what `attini status` prints. A pending approval is the exception: it is
+  printed, because a session stopped on one has no reply to show and that is
+  exactly the state the human needs to see when looking back.
 
 ### What the receiving end does
 
@@ -193,7 +230,7 @@ human can see the text before piping it on.
 Letting `read` open `conversation.jsonl` and letting the model pick which
 lines to relay: the model would then decide what is worth looking at, and the
 session record becomes a path the model can be asked to read. That is the
-permission model change this RFC is against: the conversation should be seen
+permission model change this RFC is against: the reply should be seen
 because the human asked for it, not because a model chose to look at the file.
 
 Writing the conversation to a file and having the other side `read` it: it
@@ -203,15 +240,16 @@ neither.
 ## What a turn is
 
 A session's useful part is usually its end, and the common question is "what
-was just said", so a bare `attini last` prints the last turn -- one user turn
-and the assistant records that followed it. A whole-session dump is the
-outlier, and asking for more is a later selector (see "The command").
+did it just say", so a bare `attini last` prints the assistant records that
+follow the last `user` record -- the reply, with nothing of the prompt. A
+whole-session dump is the outlier, and asking for more is a later selector
+(see "The command").
 
 A turn starts at a `user` record and owns the `assistant` records up to the
-next `user` record. That is the only boundary a reader can count without
-knowing how the model sliced the conversation. `assistant` records before the
-first `user` record belong to no turn and are not part of the last turn,
-or of any other: they answer nothing the reader asked.
+next `user` record. That is the only boundary a reader can know without
+knowing how the model sliced the conversation, and the last turn is the last
+`user` record with what followed it. `assistant` records before the first
+`user` record answer nothing the reader asked and are not part of any turn.
 
 ## Open questions
 
@@ -220,18 +258,28 @@ the receiving side's problem, and a count is the knob once it exists: `last`
 has no cap of its own, because a cap here would silently drop the oldest turn
 when the newer ones are the ones the human chose.
 
-Should the command be called `last`, with no flag or positional? The slug
-(`20261214-rfc-last-session-conversation`) names the subject, not the command.
-The name question was closed at `last`:
+Which name? The subject is now the end of a session, including the session a
+machine restart left stopped half-way -- the case that makes the command
+worth having. It only *reads*, it is about the *end* of the session, and it
+must not promise the model's answer (so not `ask`).
 
-- **`last`** (chosen) -- the question the command is asked is "what was last
-  said", and `attini last` reads as that sentence.
-- **`log`** -- `git log` is the read of a log, and that is the register the
-  command is in; the name is not a promise of the last turn, so `attini log`
-  with a default of one turn reads oddly (a log with no argument normally
-  means the whole thing).
-- **`tail`** -- what the human reaches for on a JSONL file, but `tail` usually
-  means a byte/line window, and this prints the last *turn*.
+- **`last`** (chosen) -- says "what was said last". A stopped session has no
+  last reply, only a pending request, so the word is a little narrow; the
+  output still shows what it was asking, and `last` is short and says the
+  thing the command is asked for.
+- **`show`** -- covered the stopped case (nothing about the last reply) and
+  was the closest alternative, but it is generic where `last` says the end.
+- **`resume`** -- describes the occasion (coming back to a stopped session)
+  but not the command; reading `resume` where a verb that continues the
+  session is expected misleads. Rejected.
+- **`log`** -- `git log` is the read of history from the shell, the register
+  this command is in; but a bare `log` normally means the whole history, not
+  the end.
+- **`tail`** -- what the human reaches for on a JSONL file, but `tail` is a
+  byte/line window and this is the last turn.
+
+Nothing in the command shape (session-scoped, prints text, no model) depends
+on the name; the name is closed at `last`.
 
 No selector is taken at all in the first version: a count, `--since` and
 `--json` are left out for now, as above. An option can be added afterwards if
