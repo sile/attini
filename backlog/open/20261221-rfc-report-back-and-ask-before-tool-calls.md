@@ -114,6 +114,14 @@ its instructions to use them.
 
 ## Alternatives
 
+**Decline a first response that calls tools without content**
+([20261221-rfc-decline-tool-calls-after-a-user-prompt](../closed/20261221-rfc-decline-tool-calls-after-a-user-prompt.md)).
+That RFC is the default-on complement: on every `tell` turn a first response
+with nothing said before its calls is declined, so the model has to say
+what it understood before acting. It needs no flag and covers the question
+the human did not expect to have to flag; `--ask` remains the case where
+the human wants the turn to have no tools at all.
+
 **A `tell` flag that stops after the first response even when tools are
 available (withhold `tool_calls`, report and ask, a `proceed` gate).** The
 richer design: the model reports a plan, asks a `blocking_question` with
