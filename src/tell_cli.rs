@@ -401,6 +401,18 @@ pub struct RateLimit {
     pub window: Duration,
 }
 
+/// Where a [`Continuation::Prompt`] came from. Only `tell` starts a
+/// turn by the human's own prompt; an `approve` that normalises into a
+/// prompt is still a continuation of work the human already approved, and
+/// must not be declined as if it were a fresh prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptOrigin {
+    /// `attini tell`: the human's own prompt.
+    Tell,
+    /// A pending-free `attini approve` normalised into a prompt message.
+    Approve,
+}
+
 pub enum Continuation {
     /// A fresh user prompt for this invocation.
     ///
@@ -412,7 +424,7 @@ pub enum Continuation {
     /// continuation a description of *what to do* rather than of the wire
     /// shape, and lets the one-off `RESUME_PROMPT` a pending-free approve
     /// synthesises stay image-free without a special case.
-    Prompt { text: String },
+    Prompt { text: String, origin: PromptOrigin },
     /// Resume a stopped session: approve the pending tool call in the
     /// session's `pending.json` if there is one; otherwise re-issue the
     /// identical request when the previous invocation ended in a
@@ -541,6 +553,7 @@ pub fn run(cfg: TellConfig, cont: Continuation) -> io::Result<TellOutcome> {
             (InvocationEndReason::SessionToolCallExhausted, EXIT_ERROR)
         }
         Ok(Driven::MaxTurnsExhausted) => (InvocationEndReason::MaxTurns, EXIT_ERROR),
+        Ok(Driven::ToolsDeclined) => (InvocationEndReason::ToolsDeclined, EXIT_ERROR),
         Ok(Driven::TransportFailed(_)) => (InvocationEndReason::TransportError, EXIT_ERROR),
         Err(_) => (InvocationEndReason::Error, EXIT_ERROR),
     };
@@ -601,6 +614,11 @@ enum Driven {
     /// tell "ran out of turns, resume the work" apart from a genuine
     /// failure, and tell the model *why* the previous run stopped.
     MaxTurnsExhausted,
+    /// A `tell` turn's tool calls without content were declined until
+    /// [`MAX_CONSECUTIVE_DECLINES`] was reached with the model still
+    /// returning empty calls. Recorded as
+    /// [`InvocationEndReason::ToolsDeclined`].
+    ToolsDeclined,
     /// A model call failed at the transport layer before any assistant
     /// output for the turn was recorded. Recorded as
     /// [`InvocationEndReason::TransportError`] so a later `attini
@@ -690,6 +708,7 @@ fn normalise_pending_free_approve(last: Option<InvocationEndReason>) -> Continua
     } else {
         Continuation::Prompt {
             text: resume_prompt_for(last).to_string(),
+            origin: PromptOrigin::Approve,
         }
     }
 }
@@ -775,8 +794,19 @@ fn drive(
     let is_prompt = matches!(cont, Continuation::Prompt { .. });
     let is_retry = matches!(cont, Continuation::Retry);
     let is_approve = matches!(cont, Continuation::Approve);
+    // Whether the model's tools may be declined: only a turn the human
+    // started with their own prompt (`attini tell`). A pending-free
+    // `approve` normalised into a `Prompt` is a continuation of work, and
+    // is not declined.
+    let decline_tools = matches!(
+        cont,
+        Continuation::Prompt {
+            origin: PromptOrigin::Tell,
+            ..
+        }
+    );
 
-    let mut messages = build_initial_messages(session, cfg)?;
+    let mut messages = build_initial_messages(session, cfg, decline_tools)?;
 
     // The `Prompt` path appends a fresh user record before the model
     // call; `Retry` re-issues the existing conversation as-is. Any
@@ -797,7 +827,7 @@ fn drive(
     }
 
     match cont {
-        Continuation::Prompt { text } => {
+        Continuation::Prompt { text, .. } => {
             let (images, parts) = &cfg.image_parts;
             // The record keeps the references (media type, size, sha256)
             // and not the bytes: a reader can see that a picture was
@@ -886,6 +916,10 @@ fn drive(
     // Nudge the model once with a firmer, explicit continuation request;
     // if the retry is empty too, we give up and warn rather than loop.
     let mut resume_retried = false;
+    // Consecutive responses declined for calling a tool with no content
+    // (`tell`-sourced turns only). Capped so a model that keeps answering
+    // with an empty call cannot loop forever.
+    let mut declined_count: usize = 0;
 
     for _ in 0..cfg.max_turns {
         gate.begin_turn();
@@ -976,6 +1010,36 @@ fn drive(
             }
             return Ok(Driven::Completed);
         }
+
+        // A `tell` turn whose response calls tools without any content
+        // is declined: the model has not said what it understood or what
+        // it is about to do, and the human has no chance to notice a
+        // misunderstanding before the calls run. Each call is answered
+        // with a synthetic `tool` result, nothing is executed, and the
+        // loop calls the model again to get the report. A model that
+        // keeps answering with an empty call is stopped at
+        // [`MAX_CONSECUTIVE_DECLINES`].
+        if should_decline_tools(decline_tools, &call_result.content) {
+            if declined_count >= MAX_CONSECUTIVE_DECLINES {
+                eprintln!(
+                    "[decline] model returned no content and tool calls {} times; giving up",
+                    declined_count
+                );
+                // Recorded as [`InvocationEndReason::ToolsDeclined`] rather
+                // than `Completed`, so the stop is visible in the session
+                // log; a pending-free `approve` after it continues with the
+                // plain resume prompt.
+                return Ok(Driven::ToolsDeclined);
+            }
+            declined_count += 1;
+            let content = tools_declined_result();
+            for tc in &call_result.tool_calls {
+                append_tool(session, &mut messages, &tc.id, content.clone())?;
+            }
+            eprintln!("[decline] tool calls declined: the model called tools without any content");
+            continue;
+        }
+        declined_count = 0;
 
         // Batch-approval state: every tool call in this turn that needs
         // human approval is parked here. Once the first one is seen we
@@ -1187,7 +1251,11 @@ fn canonicalise_extra_read_roots(
     out
 }
 
-fn build_initial_messages(session: &Session, cfg: &TellConfig) -> io::Result<Vec<ChatMessage>> {
+fn build_initial_messages(
+    session: &Session,
+    cfg: &TellConfig,
+    decline_tools: bool,
+) -> io::Result<Vec<ChatMessage>> {
     let mut messages = Vec::new();
     // Compaction is cumulative: the newest summary already folds in every
     // older one, so only it is sent. Sending every summary ever written
@@ -1203,6 +1271,9 @@ fn build_initial_messages(session: &Session, cfg: &TellConfig) -> io::Result<Vec
         &cfg.session_name,
     )));
     messages.push(ChatMessage::System(render_tool_batching_note()));
+    if decline_tools {
+        messages.push(ChatMessage::System(render_tools_declined_note()));
+    }
     for record in session.load_records_since_last_summary()? {
         messages.push(record.message);
     }
@@ -1246,6 +1317,21 @@ fn render_tool_batching_note() -> String {
      you would have to reissue it. Read-only calls may be freely batched \
      together, and may precede an approval-gated call; just do not put \
      them after one.\n"
+        .to_string()
+}
+
+/// Tell the model that a turn which starts with a prompt from the human
+/// must say what it understands and what it will do before calling a
+/// tool. A first response that calls a tool without any content is
+/// answered with a decline (see [`tools_declined_result`]).
+fn render_tools_declined_note() -> String {
+    "# Saying what you will do\n\n\
+     A turn that starts with a prompt from the human is answered only if you \
+     say something first: write what you understand and what you will do in \
+     the message content before calling any tool. A response that calls a \
+     tool without any content is answered with a decline and the tool is \
+     not run; reporting in words first is what the human needs to notice a \
+     misunderstanding. One sentence is enough.\n"
         .to_string()
 }
 
@@ -3249,6 +3335,32 @@ fn load_pending_or_err(session: &Session) -> io::Result<Vec<Pending>> {
         .ok_or_else(|| io::Error::other("no pending.json — nothing to approve"))
 }
 
+/// Maximum number of consecutive responses a `tell` turn may have
+/// declined for calling tools with no content before the loop gives up.
+/// A model that answers every decline with another empty call must not
+/// loop forever.
+pub const MAX_CONSECUTIVE_DECLINES: usize = 3;
+
+/// Whether a response's tool calls are declined. Only a `tell`-sourced
+/// turn declines them, and only when the response has no content: a
+/// response with one sentence is the model's reading of the prompt, and
+/// the human can already see it.
+fn should_decline_tools(decline_tools: bool, content: &str) -> bool {
+    decline_tools && content.trim().is_empty()
+}
+
+/// The synthetic `tool` result returned for a tool call declined because
+/// the model called tools without any content on a turn the human started
+/// with a prompt.
+fn tools_declined_result() -> String {
+    tool_error_json(
+        "tools_declined",
+        "the human started this turn with a prompt, not an approval, so the tool was not run. \
+         Report where the work stands, answer the human's question, and say what you would do next; \
+         the human will approve it.",
+    )
+}
+
 fn tool_error_json_from(err: &ToolExecutionError) -> String {
     tool_error_json("execution_error", &err.message())
 }
@@ -4460,6 +4572,7 @@ mod tests {
             Some(InvocationEndReason::AwaitingApproval),
             Some(InvocationEndReason::Error),
             Some(InvocationEndReason::SessionToolCallExhausted),
+            Some(InvocationEndReason::ToolsDeclined),
             None,
         ] {
             let cont = normalise_pending_free_approve(last);
@@ -4500,6 +4613,7 @@ mod tests {
     fn pre_prompt_compaction_runs_only_for_a_fresh_prompt() {
         assert!(runs_pre_prompt_compaction(&Continuation::Prompt {
             text: "hello".to_string(),
+            origin: PromptOrigin::Tell,
         }));
         assert!(!runs_pre_prompt_compaction(&Continuation::Approve));
         assert!(!runs_pre_prompt_compaction(&Continuation::Retry));
@@ -4517,6 +4631,69 @@ mod tests {
         // The gate is evaluated on the pre-normalisation `Approve`, so even
         // though the normalised form is a `Prompt`, compaction must not run.
         assert!(!runs_pre_prompt_compaction(&Continuation::Approve));
+    }
+
+    // -------------------------------------------------------------
+    // tools declined on a tell turn that calls tools without content
+    // -------------------------------------------------------------
+
+    #[test]
+    fn tools_are_declined_only_on_a_tell_turn_with_no_content() {
+        assert!(should_decline_tools(true, ""));
+        assert!(should_decline_tools(true, "   \n"));
+        // One sentence is enough to let the calls run.
+        assert!(!should_decline_tools(true, "I will read the file first."));
+        // An approve turn never declines.
+        assert!(!should_decline_tools(false, ""));
+    }
+
+    #[test]
+    fn prompt_origin_is_tell_for_tell_and_approve_for_normalised_approve() {
+        let tell = Continuation::Prompt {
+            text: "hello".to_string(),
+            origin: PromptOrigin::Tell,
+        };
+        assert!(matches!(
+            tell,
+            Continuation::Prompt {
+                origin: PromptOrigin::Tell,
+                ..
+            }
+        ));
+        let approve = normalise_pending_free_approve(Some(InvocationEndReason::Completed));
+        assert!(matches!(
+            approve,
+            Continuation::Prompt {
+                origin: PromptOrigin::Approve,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn pending_free_approve_continues_after_a_tools_declined_stop() {
+        // The decline cap is not a transport fault or a turn limit: a
+        // later `approve` just continues with the plain resume prompt.
+        let cont = normalise_pending_free_approve(Some(InvocationEndReason::ToolsDeclined));
+        match cont {
+            Continuation::Prompt { text, .. } => assert_eq!(text, RESUME_PROMPT),
+            Continuation::Retry => panic!("expected Prompt, got Retry"),
+            Continuation::Approve => panic!("expected Prompt, got Approve"),
+        }
+    }
+
+    #[test]
+    fn tools_declined_note_is_added_to_the_request() {
+        let note = render_tools_declined_note();
+        assert!(note.contains("content"));
+        assert!(note.contains("decline"));
+    }
+
+    #[test]
+    fn tools_declined_result_is_a_tools_declined_error() {
+        let content = tools_declined_result();
+        assert!(content.contains("\"tools_declined\""));
+        assert!(content.contains("prompt"));
     }
 
     // -------------------------------------------------------------
