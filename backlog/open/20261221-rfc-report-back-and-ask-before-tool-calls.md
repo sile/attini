@@ -6,9 +6,10 @@
 allowed. The request sent to the model carries no tool definitions at all,
 so the model cannot call a tool, and the turn is a single response: the
 assistant's reply, or a question to the human. The reply is what the human
-reads; its end is recorded as `answer_only` rather than `completed`, so a
-reader can see the turn did nothing to the workspace. The flag is off by
-default, so `attini tell` without it behaves exactly as it does today.
+reads; nothing is recorded differently, because a turn that ran no tools
+and made one response differs from an ordinary turn only in its request.
+The flag is off by default, so `attini tell` without it behaves exactly as
+it does today.
 
 ## Motivation
 
@@ -72,26 +73,29 @@ including one that has a prompt, `--stdin`, or `--image`.
 
 ### What is recorded and reported
 
-`InvocationEndReason` gains one value:
+Nothing is added to the records. The `User` record of an `--ask` turn is
+the same `SessionRecord::User` as any other, and no flag on it says the
+turn was a question: the model sees the conversation the same way whether
+the previous prompt was an `--ask` or a `tell`, and the next `tell` is the
+answer to whichever it was.
 
-```rust
-AnswerOnly,
-```
-
-written as `answer_only`. The turn ends with it whether the reply is prose,
-empty, or (ignored) a tool call; the reason says the turn was a no-tool
-turn, not whether the model answered well. It is distinct from `Completed`
-so `attini status` and the RFC on recording a signal-interrupted turn can
-tell a turn that ran no tools apart from one that could have; no reader
-changes its behaviour on it today.
+No end reason is added for the turn either: a one-response, no-tool turn
+ends as `Completed` like any other turn that produced an answer. A reason
+of its own could record that the last turn was run with no tools, but
+nothing would act on the difference (the RFC on recording a
+signal-interrupted turn adds end reasons where a later reader has to tell
+what happened, and an `--ask` turn has nothing to tell -- it did not fail,
+was not cut off, and the human who ran it knows), and a value added to
+`InvocationEndReason` costs every reader's match for that nothing. The
+`InvocationStart` breadcrumb on stderr and the transcript do not change.
 
 `TellOutcome` gains no new case: the turn exits with `EXIT_OK` as a
 completed turn does, since nothing failed.
 
-`resume_prompt_for` gets no case for `AnswerOnly`: `attini approve` on such
-a session falls into the plain `RESUME_PROMPT` ("Continue from where you
-left off") as it does for `Completed`. That is the right thing here -- an
-answered question followed by `approve` is the human saying "now act on
+`resume_prompt_for` gets no case: `attini approve` on a session whose last
+turn was `--ask` falls into the plain `RESUME_PROMPT` ("Continue from where
+you left off") as it does for `Completed`. That is the right thing here --
+an answered question followed by `approve` is the human saying "now act on
 it".
 
 ### The model's prompt
@@ -141,17 +145,19 @@ cannot ignore, and the reply still has to be handled if a model emits a
 
 ## Open questions
 
-Should a reply that ends with a question (prose, no tool call) be recorded
-differently, or printed differently, so the human can see the model is
-waiting? There is no mechanism here to distinguish a reply that asks from
-one that states; the question is whether the turn should carry a flag, or
-be left as ordinary prose that happens to end in `?`.
+Should a reply that ends with a question, in prose and with no tool call,
+be treated specially -- recorded or printed as a question rather than as a
+reply? Decided: no. A reply is a reply, whether or not it ends in `?`;
+there is nothing to parse, and the `--ask` flag is what says the human wants
+an answer rather than an action.
 
-Is `--ask` useful enough on its own, or does it need a follow-up that
-continues the turn once the human has answered? The next `attini tell` is
-that follow-up as today; the question is whether the `User` from `--ask`
-and the `User` from the next `tell` should be distinguishable in the
-transcript beyond the `AnswerOnly` end reason between them.
+Should the `User` record of an `--ask` turn be distinguishable, in the
+transcript, from the `User` record of a `tell` that came before or after
+it? Decided: no. The record is the same `SessionRecord::User`; the turn is
+what the records between `InvocationStart` and `InvocationEnd` are, and
+nothing acts on the difference. Whether the turn should end with an
+`answer_only` reason was weighed and decided against for the same reason
+(see Design).
 
 ## Outcome
 
