@@ -14,9 +14,9 @@ dependencies = [
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "noargs"
@@ -26,9 +26,9 @@ checksum = "af5b13e43c3b5f1b4f2db60f5f03c803a04f5dd0a6fd44c83b5517ca1ec42ac4"
 
 [[package]]
 name = "nojson"
-version = "0.3.16"
+version = "0.3.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b88da0c1ed3030692d6df4d35d5bcaef1e53b840fa21d9d708aca2595f21d8f0"
+checksum = "e8641cccb5faf78ae78e33b819b4045c66e29f2737e8907ebe386540fe19ce87"
 
 [[package]]
 name = "noprop"
