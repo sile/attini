@@ -2,21 +2,19 @@
 
 ## Summary
 
-A turn that starts with a `User` record (a fresh `attini tell`, or an
-`attini approve` that has no pending call to run) is started by the human,
-not continued by the model. The model's `tool_calls` in the first response
-of such a turn are declined: none is executed, no approval is pending, and
+A turn that starts with a `User` record (a fresh `attini tell`) is started
+by the human, not continued by the model. The model's `tool_calls` in the
+first response of such a turn are declined: none is executed, no approval is pending, and
 each is answered with a synthetic `tool` result saying the tool was not run
 because the human started this turn with a prompt, and asking the model to
-report where the work stands and ask the human what to do. The rest of the
-turn is the model's reply to that result -- the human's question answered,
-with the decline in the transcript -- and the turn ends as `Completed`. The
-human then decides: their next `tell` is another prompt and is declined the
-same way, and the tool calls that do run are the ones that come with a
-pending call to approve.
+report where the work stands and ask the human what to do. The model is
+then called once more and reports: it answers the question, says what it
+understands and what it would do, and asks the human what to do. The turn
+ends as `Completed` when the report has no tool calls.
 
-The transcript is an ordinary one: the `User` record has no flag for it, no
-end reason is added, and the `tool` result is the only mark.
+The human then decides. Nothing about the transcript is special: the `User`
+record has no flag, no end reason is added, and the `tool` result is the
+only mark.
 
 ## Motivation
 
@@ -54,6 +52,13 @@ had answered the previous prompt with `tell` rather than `approve`; a
 `tell` with no previous pending produces the same shape -- a `tool_call`
 and an approval prompt, no reply.)
 
+The same applies to a plain work order (`attini tell "fix the bug in
+src/foo.rs"`). A model that has not shown its reading of the order -- what
+it understood and what it means to do -- and calls a tool first leaves the
+human no chance to notice a misunderstanding until the tool calls (and
+their changes) are already in front of them. The first response must be a
+report, not a call.
+
 `attini tell --ask`
 ([20261221-rfc-report-back-and-ask-before-tool-calls](20261221-rfc-report-back-and-ask-before-tool-calls.md))
 is not this. That flag is a deliberate choice by the human to get an
@@ -66,20 +71,16 @@ model reports and asks.
 
 ### Which turns are declined
 
-One rule: a turn in which this invocation appended a `SessionRecord::User`
-(the `Continuation::Prompt` arm of `drive`) does not execute any tool call
-of that turn. Nothing is screened per tool and no kind is special-cased: it
-is the turn that is declined.
+One rule: a turn in which this invocation appended a fresh human prompt
+(`attini tell`, the `Continuation::Prompt` arm of `drive`) does not
+execute any tool call of the first response. Nothing is screened per tool
+and no kind is special-cased: it is the turn that is declined.
 
 - `attini tell "..."`, with or without `--stdin` or `--image`, arrives as
   `Continuation::Prompt` and is declined.
-- A pending-free `attini approve` normalises into `Continuation::Prompt`
-  (`resume_prompt_for` text, or `RESUME_NUDGE_PROMPT` when the model
-  answers with nothing) and is declined the same way -- the human has not
-  approved anything, they have only said "go on".
-- A pending `attini approve` (a `pending.json` exists) is not a prompt: the
-  human is approving the parked call. It runs, and the turn runs with its
-  tools as today.
+- `attini approve` is unchanged, in all its cases: pending approve
+executes the parked call, and a pending-free approve resumes with its
+  reason-aware message, as today. It is not declined.
 - `Continuation::Retry` of a transport failure appends no `User` record,
   so nothing is declined and the previous request is re-issued unchanged.
 
@@ -95,20 +96,27 @@ call order, is answered with a `tool` result through the same `append_tool`
 the executor uses:
 
 ```json
-{"error":"tools_declined","message":"the human started this turn with a prompt, not an approval, so the tool was not run. Report where the work stands and ask the human what to do, then wait for the reply."}
+{"error":"tools_declined","message":"the human started this turn with a prompt, not an approval, so the tool was not run. Report where the work stands, answer the human's question, and say what you would do next; the human will approve it."}
 ```
 
 The `ToolCallGate` (`turn_tool_call_limit`, `tool_call_rate`,
-`session_tool_call_max`) is not consulted, because nothing is run. The
-message gives the model no work to do, so the loop ends the turn there
-rather than calling the model again: one response, one set of declined
-calls, `Completed`. That is the report-and-ask turn promised above: the
-human is not left watching the model call tools again to be declined again.
+`session_tool_call_max`) is not consulted, because nothing is run.
 
-Unlike the `--ask` turn, the tool definitions stay in the request: the
-model is told not to call tools, not prevented from calling them, and a
-turn with no tool definitions cannot make the call that the transcript
-needs to show as declined.
+### The report turn
+
+After the declined calls are answered, the loop calls the model again --
+this is the report the human asked for. On that call:
+
+- If the model returns a reply with no tool calls, the turn ends as
+  `Completed` and the human reads the report (the question answered, the
+  understanding of the order, and the plan).
+- If the model calls tools again in that second response, those calls are
+  executed (or parked for approval) as ordinary calls: the decline is
+  about the first response, which had to be a report, not a call.
+
+That way a model that can only answer by calling a tool (e.g. `read` to
+check the current state) is not stuck in a decline loop, while the human
+still sees the report first.
 
 ### The prompt note
 
@@ -127,11 +135,8 @@ sees them as part of the conversation the same way it sees any tool result.
 - The `User` record is the ordinary `SessionRecord::User`; it is not
   distinguishable from one that was not declined.
 - `InvocationEndReason` is `Completed`; no value is added.
-- `resume_prompt_for` and `normalise_pending_free_approve` are unchanged.
-  An `attini approve` after a declined turn is a pending-free approve
-  (the human said "go on" only), so it is declined again -- the reply to
-  the model's question that allows tools is the one that comes with a
-  pending call to approve, or with `tell` after the model has reported.
+- `resume_prompt_for` and `normalise_pending_free_approve` are unchanged,
+  and `attini approve` keeps its behaviour: it is not a declined turn.
 
 Nothing shows on the human's screen about why a call did not run; the
 `tool` result is in the transcript, and `attini status` does not change.
