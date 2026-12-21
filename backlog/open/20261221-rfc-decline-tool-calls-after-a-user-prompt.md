@@ -146,6 +146,11 @@ that calls a tool without any content is answered with a decline. The
 `tool` result above is the hard part; the sentence is what lets a model
 obey without calling a tool first to find out.
 
+The note is added by `build_initial_messages`, beside the scratchpad and
+batching notes, and only for a `tell`-sourced turn (the origin carried on
+the continuation, above). An `approve` never declines a call, so its
+request does not carry the note.
+
 ### Recorded and reported
 
 The decline is recorded by the `tool` results, and only by them: the model
