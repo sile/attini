@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use attini::session_cmd;
-use attini::tell_cli::{self, Continuation, RateLimit, TellConfig};
+use attini::tell_cli::{self, Continuation, PromptOrigin, RateLimit, TellConfig};
 
 const EXIT_USAGE: u8 = 2;
 const EXIT_RUNTIME: u8 = 1;
@@ -380,7 +380,10 @@ fn try_run_tell(args: &mut noargs::RawArgs) -> Result<CommandOutcome, RunError> 
     } else {
         p
     };
-    let cont = Continuation::Prompt { text: p };
+    let cont = Continuation::Prompt {
+        text: p,
+        origin: PromptOrigin::Tell,
+    };
 
     let authorization = attini::sansio::permissions::Authorization::PerTool;
 

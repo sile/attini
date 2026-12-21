@@ -920,6 +920,12 @@ pub enum InvocationEndReason {
     /// of turns, resume the work" apart from a genuine failure, and tell
     /// the model *why* the previous run stopped.
     MaxTurns,
+    /// A `tell` turn's first response called tools without any content
+    /// and was declined, and the model kept answering with empty tool
+    /// calls until the decline cap was reached. Distinct from
+    /// [`Self::Completed`] so the stop is visible in the session log
+    /// rather than looking like an ordinary finished turn.
+    ToolsDeclined,
 }
 
 impl InvocationEndReason {
@@ -931,6 +937,7 @@ impl InvocationEndReason {
             Self::TransportError => "transport_error",
             Self::SessionToolCallExhausted => "session_tool_call_exhausted",
             Self::MaxTurns => "max_turns",
+            Self::ToolsDeclined => "tools_declined",
         }
     }
 }
@@ -1327,6 +1334,7 @@ fn parse_invocation_end_reason(line: &str) -> Result<Option<InvocationEndReason>
         "transport_error" => InvocationEndReason::TransportError,
         "session_tool_call_exhausted" => InvocationEndReason::SessionToolCallExhausted,
         "max_turns" => InvocationEndReason::MaxTurns,
+        "tools_declined" => InvocationEndReason::ToolsDeclined,
         other => return Err(format!("unknown invocation_end.reason {other:?}")),
     };
     Ok(Some(parsed))
@@ -1417,6 +1425,7 @@ fn parse_session_record_line(line: &str) -> Result<Option<SessionRecord>, String
                 "transport_error" => InvocationEndReason::TransportError,
                 "session_tool_call_exhausted" => InvocationEndReason::SessionToolCallExhausted,
                 "max_turns" => InvocationEndReason::MaxTurns,
+                "tools_declined" => InvocationEndReason::ToolsDeclined,
                 other => return Err(format!("unknown invocation_end.reason {other:?}")),
             };
             Ok(Some(SessionRecord::InvocationEnd { ts, reason }))
@@ -2054,6 +2063,10 @@ mod tests {
             "session_tool_call_exhausted"
         );
         assert_eq!(InvocationEndReason::MaxTurns.as_str(), "max_turns");
+        assert_eq!(
+            InvocationEndReason::ToolsDeclined.as_str(),
+            "tools_declined"
+        );
     }
 
     #[test]
