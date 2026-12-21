@@ -1,16 +1,23 @@
-# RFC: decline the tool calls of a turn that began with a human prompt, so the model reports and waits for the human
+# RFC: decline a first response that calls tools without saying anything, so the model reports and waits for the human
 
 ## Summary
 
 A turn that starts with a `User` record (a fresh `attini tell`) is started
-by the human, not continued by the model. The model's `tool_calls` in the
-first response of such a turn are declined: none is executed, no approval is pending, and
-each is answered with a synthetic `tool` result saying the tool was not run
+by the human, not continued by the model. When the model's first response
+of such a turn carries `tool_calls` and no content -- it calls a tool
+without saying what it understood or what it is about to do -- the calls
+are declined: none is executed, no approval is pending, and each is
+answered with a synthetic `tool` result saying the tool was not run
 because the human started this turn with a prompt, and asking the model to
 report where the work stands and ask the human what to do. The model is
 then called once more and reports: it answers the question, says what it
 understands and what it would do, and asks the human what to do. The turn
 ends as `Completed` when the report has no tool calls.
+
+A first response that has content is *not* declined: the content is the
+model's reading of what the human said, and a human who reads it can
+notice a misunderstanding before the calls run. The rule is time *what*
+without *why*, not *calling a tool at all*.
 
 The human then decides. Nothing about the transcript is special: the `User`
 record has no flag, no end reason is added, and the `tool` result is the
@@ -56,8 +63,8 @@ The same applies to a plain work order (`attini tell "fix the bug in
 src/foo.rs"`). A model that has not shown its reading of the order -- what
 it understood and what it means to do -- and calls a tool first leaves the
 human no chance to notice a misunderstanding until the tool calls (and
-their changes) are already in front of them. The first response must be a
-report, not a call.
+their changes) are already in front of them. The first response has to say
+something.
 
 `attini tell --ask`
 ([20261221-rfc-report-back-and-ask-before-tool-calls](20261221-rfc-report-back-and-ask-before-tool-calls.md))
@@ -71,29 +78,34 @@ model reports and asks.
 
 ### Which turns are declined
 
-One rule: a turn in which this invocation appended a fresh human prompt
-(`attini tell`, the `Continuation::Prompt` arm of `drive`) does not
-execute any tool call of the first response. Nothing is screened per tool
-and no kind is special-cased: it is the turn that is declined.
+One rule: a first response with `tool_calls` and empty content, in a turn
+that this invocation started with a fresh human prompt (`attini tell`, the
+`Continuation::Prompt` arm of `drive`), is declined. A first response with
+content is not declined -- its calls run as today. Nothing is screened per
+tool and no kind is special-cased.
 
-- `attini tell "..."`, with or without `--stdin` or `--image`, arrives as
-  `Continuation::Prompt` and is declined.
-- `attini approve` is unchanged, in all its cases: pending approve
-executes the parked call, and a pending-free approve resumes with its
-  reason-aware message, as today. It is not declined.
-- `Continuation::Retry` of a transport failure appends no `User` record,
-  so nothing is declined and the previous request is re-issued unchanged.
+- `attini tell "..."`, with or without `--stdin` or `--image`, is
+  declined when its first response has no content.
+- `attini approve` is unchanged, in all its cases: pending approve executes
+  the parked call, and a pending-free approve resumes with its reason-aware
+  message, as today. It is not declined.
+
+The source of the continuation has to be carried into `drive`, because a
+pending-free `attini approve` is normalised into `Continuation::Prompt`
+(`resume_prompt_for` text) before the loop sees it. `Continuation::Prompt`
+gains an origin (tell vs approve) or a separate `Continuation::ApproveResumed`
+so that the normalised approve stays an `approve`, not a declined turn.
 
 `TellConfig` gains no field and the CLI no flag: the decline is a property
-of how the turn begins, not an option.
+of how the turn began, not an option.
 
 ### What happens to the calls
 
-The response is recorded as an `Assistant` record and its content is
-printed as today. The calls are not executed, no `Pending` is built, and
-none of the approval prompts or suggested rules is printed. Each call, in
-call order, is answered with a `tool` result through the same `append_tool`
-the executor uses:
+The response is recorded as an `Assistant` record exactly as today (with
+its empty content and its `tool_calls`). The calls are not executed, no
+`Pending` is built, and none of the approval prompts or suggested rules
+is printed. Each call, in call order, is answered with a `tool` result
+through the same `append_tool` the executor uses:
 
 ```json
 {"error":"tools_declined","message":"the human started this turn with a prompt, not an approval, so the tool was not run. Report where the work stands, answer the human's question, and say what you would do next; the human will approve it."}
@@ -110,22 +122,27 @@ this is the report the human asked for. On that call:
 - If the model returns a reply with no tool calls, the turn ends as
   `Completed` and the human reads the report (the question answered, the
   understanding of the order, and the plan).
-- If the model calls tools again in that second response, those calls are
-  executed (or parked for approval) as ordinary calls: the decline is
-  about the first response, which had to be a report, not a call.
+- If the model calls tools again without content, that response is treated
+  the same as the first: it is declined too, and the model is called
+  again. The retry is not exempt.
+- If the model calls tools *with* content (its reading of the situation),
+  those calls are executed (or parked for approval) as ordinary calls:
+  the content is the report the human needed, and the calls are the work
+  that follows it.
 
-That way a model that can only answer by calling a tool (e.g. `read` to
-check the current state) is not stuck in a decline loop, while the human
-still sees the report first.
+The repeated-decline case needs a limit: a model that answers every
+decline with another empty call must not loop forever. Consecutive empty
+responses that are declined are capped, and hitting the cap ends the turn
+(see the open question on the end reason).
 
 ### The prompt note
 
 One sentence is appended to the system message, `TOOLS_DECLINED_PROMPT`:
-after a prompt from the human, tool calls are not run until the human
-approves; the first response reports where the work stands and asks what
-to do, and a tool call is answered with a decline. The `tool` result above
-is the hard part; the sentence is what lets a model obey without calling a
-tool first to find out.
+on a turn that starts with a prompt from the human, say what you
+understand and what you will do before calling a tool; a first response
+that calls a tool without any content is answered with a decline. The
+`tool` result above is the hard part; the sentence is what lets a model
+obey without calling a tool first to find out.
 
 ### Recorded and reported
 
@@ -143,6 +160,11 @@ Nothing shows on the human's screen about why a call did not run; the
 
 ## Alternatives
 
+**Decline every tool call of a first response, content or not.** The
+original shape. Rejected: content is the model's reading of the prompt,
+and if it has written one the human can already see a misunderstanding;
+declining in that case delays the work without adding information.
+
 **A flag on `tell` (`--ask`).** A deliberate answer-only turn with no tool
 definitions, for a question the human wants answered in words. Here the
 human did not ask for a special turn; they asked something, and the model
@@ -155,7 +177,8 @@ is one sentence repeated in every request.
 
 **Let read-only calls through.** The human's question is about the work; a
 model that answers it by calling `read` is already the behaviour being
-fixed. The rule is about the turn, not a list of safe kinds.
+fixed. The rule is about whether the model said anything, not a list of
+safe kinds.
 
 **Refuse the whole first response and ask the model to try again with no
 tools.** Then the report is an extra model call and the first response's
@@ -163,6 +186,10 @@ content and calls are dropped from the conversation. Answering the calls
 the model did make keeps it a part of the conversation.
 
 ## Open questions
+
+What end reason should the capped decline loop record when the model keeps
+answering with an empty tool call? `Completed` would look like a normal
+reply; a value of its own would make it visible.
 
 Should each declined call also be recorded as a `ToolApproval` with
 `Reject`? A `tool` result is what the model needs; a `ToolApproval` records
