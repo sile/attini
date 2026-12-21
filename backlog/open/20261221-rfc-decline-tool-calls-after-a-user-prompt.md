@@ -16,8 +16,10 @@ ends as `Completed` when the report has no tool calls.
 
 A first response that has content is *not* declined: the content is the
 model's reading of what the human said, and a human who reads it can
-notice a misunderstanding before the calls run. The rule is time *what*
-without *why*, not *calling a tool at all*.
+notice a misunderstanding before the calls run. One sentence is enough
+-- any words are a large improvement over silence, and the rule does not
+demand a detailed plan. The rule is time *what* without *why*, not
+*calling a tool at all*.
 
 The human then decides. Nothing about the transcript is special: the `User`
 record has no flag, no end reason is added, and the `tool` result is the
@@ -81,8 +83,8 @@ model reports and asks.
 One rule: a first response with `tool_calls` and empty content, in a turn
 that this invocation started with a fresh human prompt (`attini tell`, the
 `Continuation::Prompt` arm of `drive`), is declined. A first response with
-content is not declined -- its calls run as today. Nothing is screened per
-tool and no kind is special-cased.
+content is not declined -- its calls run as today, even if the content is
+one sentence. Nothing is screened per tool and no kind is special-cased.
 
 - `attini tell "..."`, with or without `--stdin` or `--image`, is
   declined when its first response has no content.
