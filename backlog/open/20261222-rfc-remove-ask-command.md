@@ -36,6 +36,21 @@ question is a `tell`, and `ask` is what remains for one that is not. Keeping
 a command whose role is "the other, smaller way to ask" is not worth the
 second code path; removing it is simpler.
 
+Its one distinct strength -- asking about a session without writing to it --
+does not carry far either. `attini tell` can also be asked while a session
+is running (the turn is queued/recorded, not blocked), so watching a session
+by asking is not something `ask` alone offers. And the follow-up Q&A cache
+that was meant to make `ask` good for that is keyed to the observed records:
+a session that is still working changes its transcript on nearly every
+attempt, so the fingerprint flips, the cache resets, and a follow-up
+question cannot build on the previous answer. In the situation where
+monitoring matters most, the cache is the part that does not help.
+
+What is left for `ask` is the read-only guarantee itself (asking without
+adding a turn to the log), which the conversation's own `tell --ask` turn
+covers more simply: same conversation, same model, recorded in the log
+where the work is.
+
 ## Design
 
 ### What is removed
