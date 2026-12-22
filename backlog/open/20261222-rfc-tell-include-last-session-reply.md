@@ -38,13 +38,14 @@ piped text -- just without the piping and the directory change.
 
 ### The option
 
-`attini tell` gains `--quote PATH`, where `PATH` is the path of a session
-directory -- the `.attini/<NAME>` directory itself, not a session name.
-Repeatable: `--quote` may be given more than once, and the replies are
-appended in the order the flags appear, like `--image`.
+`attini tell` gains `--quote PATH` with the short form `-q`, where `PATH` is
+the path of a session directory -- the `.attini/<NAME>` directory itself,
+not a session name. Repeatable: `--quote` may be given more than once, and
+the replies are appended in the order the flags appear, like `--image`.
 
-No short flag is proposed: the name is the settled face of the option, and a
-short form can be added later if one is wanted and letters are unused.
+`-q` is free in `tell` (taken: `-s` session, `-t` temperature, `-i` image,
+`-I` stdin), and it matches the option's initial rather than a second
+mnemonic, as `-i`/`-I` do.
 
 ### What it does
 
@@ -67,6 +68,15 @@ When `--quote` is given, for each path:
    The header names the path so a prompt quoting two sessions keeps the
    replies distinguishable. With `--stdin` also given, its block appears too;
    the order is `--quote` blocks first, then `--stdin`.
+
+   Decision on the path itself: the header keeps `<PATH>` as the human wrote
+   it, and the path is not otherwise added to the prompt. The reply block is
+   the content the human is carrying over; the path is where it came from,
+   and the header already says that much (it is what makes two blocks
+   distinguishable). Adding a separate line saying "quoted from <PATH>" would
+   only repeat the header. If the model needs to act on the other session
+   (read its files, run `attini approve -s` there), the human says so in the
+   prompt, or the path is already in the header for it to read.
 
 A `--quote` path that is missing or is not a session directory (no
 `conversation.jsonl`) is an error that names the path, not a silent skip: the
@@ -123,8 +133,8 @@ candidates:
 
 - `--quote PATH` -- quote another session's last reply. Names the action
   (quote) and the thing quoted (the reply); the fact that the value is a
-  path is in the option's type, not its name. A short form, if any, is
-  taken at implementation time once the unused letters are checked.
+  path is in the option's type, not its name. Short form `-q`, free in
+  `tell`.
 - `--last PATH` -- rejected: it shares a name with the `attini last`
   subcommand and invites the reading "resend the last turn" rather than
   "use the last reply of that session".
