@@ -33,7 +33,7 @@ can distinguish "not implemented yet" from "intentionally not there".
 - **Status:** removed entirely (`ec12bc5`).
 - **Why not:** it was synchronous and serial (no concurrency), its only real
   value was context isolation, and that value is already achieved with a
-  separate `attini tell -s 別名` session or `attini ask -s 別名`. The tool
+  separate `attini tell -s 別名` session. The tool
   only added complexity and an extra approval surface.
 
 ### 3. AGENTS.md / agent instruction files
@@ -80,9 +80,9 @@ can distinguish "not implemented yet" from "intentionally not there".
 - **Why not:** attini already gates the consequential writes; a separate mode
   added a second, redundant notion of "how much approval" a session needs and
   a persistent state file to keep in sync. The human is the final gate by
-  default, and `attini ask` is the read-only way to inspect or query a
-  session without touching it. There is no whitelisted "semi-approval" state
-  to toggle into.
+  default, and `attini status` / `attini last` are the read-only way to
+  inspect a session without touching it. There is no whitelisted
+  "semi-approval" state to toggle into.
 
 ### 7. `--local-only` mode and rule attributes (`readonly` / `network`)
 
@@ -109,9 +109,8 @@ can distinguish "not implemented yet" from "intentionally not there".
 - **Why not:** the underlying need ("try things without permanently polluting
   the log") is met by plain file operations. `conversation.jsonl` is an open,
   human-editable file: snapshot before risky work by copying it, and restore by
-  copying back; "fork" is copying the session directory to a new name. Asking
-  questions without writing is what `attini ask` already does. A first-class
-  primitive would have to introduce a `seq` into the on-disk schema and solve
+  copying back; "fork" is copying the session directory to a new name. A
+  first-class primitive would have to introduce a `seq` into the on-disk schema and solve
   rollback across a compaction `Summary` boundary (where the underlying records
   are already replaced) — real cost for a need that existing tools cover.
 

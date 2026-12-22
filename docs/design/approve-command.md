@@ -45,7 +45,7 @@ Two problems:
    along on that command.
 2. **It is conceptually a command, not a modifier.** "Approve the pending call" is a
    self-contained action on a session, in the same family as `attini status` /
-   `attini ask`. Modelling it as a subcommand gives it its own `--help`, its own
+   `attini last`. Modelling it as a subcommand gives it its own `--help`, its own
    name in the top-level command list, and shell-completion/tab-completion ergonomics.
    Decisively: an `approve` subcommand has **no positional**, so `attini approve --approv`
    is a clean unknown-flag error — the fall-through in (1) cannot happen there.
