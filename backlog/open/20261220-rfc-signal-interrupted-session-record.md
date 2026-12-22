@@ -120,7 +120,7 @@ looks like it simply ended.
 ### Scope
 
 Only `attini tell` and `attini approve` (which share `tell_cli::run`) take
-the handler. `attini status`, `attini last`, `attini ask` and the rest do not
+the handler. `attini status`, `attini last` and the rest do not
 install it: they are short-lived reads, and a SIGINT during one of them
 leaves nothing half-written to record.
 

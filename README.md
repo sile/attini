@@ -47,7 +47,7 @@ than letting the agent infer or guess:
   extra context at runtime.
 - **State changes are surfaced.** `patch` shows a preview (file list + a
   diff) and waits for approval on any non-tracked write; the model's
-  in-flight intent is observable via `attini ask` / `attini status`; and a
+  in-flight intent is observable via `attini status` / `attini last`; and a
   one-line status is printed to stderr so you always know which session/model
   is advancing. Diagnostic output never pollutes stdout.
 - **No silent side effects.** Reaching outside the workspace — a read or a
@@ -98,8 +98,8 @@ was bad, or just not built yet?" — for these, deliberately:
   model obeys (there is none, by LLM nature). Paste via `--stdin` instead.
 - **Plan mode (`--plan=on|off`).** Removed. attini already gates consequential
   writes; a separate mode added a second, redundant notion of "how much
-  approval" and a state file to keep in sync. Use `attini ask` to inspect a
-  session read-only.
+  approval" and a state file to keep in sync. Use `attini status` and
+  `attini last` to inspect a session read-only.
 - **`--local-only` mode and rule attributes (`readonly` / `network`).**
   Removed, along with the `Mode` axis. Approval is a single, flat thing: a rule
   is allow or deny, or absent (which falls through to a pending approval).
@@ -298,7 +298,7 @@ compaction before it runs. `ATTINI_STATUS_LINE=0` disables the line.
 
 attini keeps no abstraction over session data. A session is a directory under
 `.attini/<NAME>/` holding `conversation.jsonl` (append-only JSONL), `pending.json`
-(when a turn stopped for approval), `ask.json`, a `scratchpad/`, and a `LOCK`.
+(when a turn stopped for approval), a `scratchpad/`, and a `LOCK`.
 You can list, read, or delete sessions with ordinary shell tools:
 
 ```sh
@@ -313,7 +313,6 @@ tedious. None of them acquire the session `LOCK` or write to the conversation lo
 
 ```sh
 attini status   -s NAME [--json]   # lock + summary + pending calls + aggregate metrics
-attini ask      -s NAME [QUESTION] # ask the model to summarise the current state
 attini last     -s NAME            # the model's reply to the last prompt (or the pending approval)
 ```
 
@@ -425,30 +424,6 @@ not tracked by git and never appear in `git diff`. Because they are non-tracked,
 **Lifecycle:** scratchpad files are not auto-cleaned during a session — there is no
 time- or size-based cleanup. They persist until you delete the session directory
 yourself (`rm -rf .attini/<NAME>/`).
-
-## Current ask (read-only)
-
-`attini ask -s NAME [QUESTION]` asks the model to summarise the current state of a
-session without touching the conversation log: what is in progress, any pending tool
-call, and (when a `QUESTION` is supplied) a direct answer to that question. Records
-since the last compaction summary are used by default; `--all` uses the whole
-conversation and `--limit N` keeps only the most recent N records.
-`--max-tokens N` caps the summariser response size. It is purely
-observational — adjust the course by running `attini tell -s NAME "<new
-instruction>"` (or a fresh session) and letting the model revise its approach
-naturally.
-
-Each `ask` caches the last two question/answer pairs in `.attini/<NAME>/ask.json`
-and feeds them back (as a non-authoritative hint) on the next `ask`, so a
-follow-up question can build on an earlier answer. The cache is keyed to the
-records actually observed: changing `--all`/`--limit`, or the session advancing,
-produces a different fingerprint and resets the cache (a short `(prior ask context
-reset: ...)` note is printed).
-
-```sh
-attini ask -s main
-attini ask -s main "What is the model currently working on?"
-```
 
 ## Last turn (read-only)
 

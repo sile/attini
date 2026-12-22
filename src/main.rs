@@ -176,17 +176,6 @@ fn run() -> Result<RunOutcome, RunError> {
             return Ok(RunOutcome::Ok);
         }
     }
-    match try_run_ask(&mut args)? {
-        CommandOutcome::NotHandled => {}
-        CommandOutcome::Done => return Ok(RunOutcome::Ok),
-        CommandOutcome::Exit(_) => unreachable!("attini ask never exits"),
-        CommandOutcome::Help => {
-            if let Some(help) = args.finish()? {
-                print!("{help}");
-            }
-            return Ok(RunOutcome::Ok);
-        }
-    }
     match try_run_last(&mut args)? {
         CommandOutcome::NotHandled => {}
         CommandOutcome::Done => return Ok(RunOutcome::Ok),
@@ -535,70 +524,6 @@ fn try_run_approve(args: &mut noargs::RawArgs) -> Result<CommandOutcome, RunErro
     match tell_cli::run(cfg, Continuation::Approve).map_err(|e| RunError::Runtime(e.to_string()))? {
         tell_cli::TellOutcome::Exit(code) => Ok(CommandOutcome::Exit(code)),
     }
-}
-
-// -------------------------------------------------------------------
-// `attini ask` command family
-// -------------------------------------------------------------------
-
-fn try_run_ask(args: &mut noargs::RawArgs) -> Result<CommandOutcome, RunError> {
-    if !noargs::cmd("ask")
-        .doc("Ask the model about the current state of a session (read-only)")
-        .take(args)
-        .is_present()
-    {
-        return Ok(CommandOutcome::NotHandled);
-    }
-    let session_name: String = noargs::opt("session")
-        .short('s')
-        .ty("NAME")
-        .doc("Session name; directory is .attini/<NAME>/")
-        .default("main")
-        .env(SESSION_ENV)
-        .take(args)
-        .then(|o| o.value().parse())?;
-    let model: String = noargs::opt("model")
-        .ty("NAME")
-        .doc("Model name used for the summariser")
-        .default(DEFAULT_MODEL)
-        .env(MODEL_ENV)
-        .take(args)
-        .then(|o| o.value().parse())?;
-    let limit: Option<usize> = noargs::opt("limit")
-        .ty("N")
-        .doc("Only summarise the most recent N conversation records")
-        .take(args)
-        .present_and_then(|o| o.value().parse::<usize>())?;
-    let all = noargs::flag("all")
-        .doc("Summarise the entire conversation, ignoring the last summary cutoff")
-        .take(args)
-        .is_present();
-    let max_tokens: Option<u64> = noargs::opt("max-tokens")
-        .ty("N")
-        .doc("Maximum tokens for the summariser response")
-        .env(MAX_TOKENS_ENV)
-        .take(args)
-        .present_and_then(|o| o.value().parse::<u64>())?;
-    let question: Option<String> = noargs::arg("[QUESTION]")
-        .doc("Optional question to focus the model's answer on the current state")
-        .example("What is the model currently working on?")
-        .take(args)
-        .present_and_then(|a| a.value().parse())?;
-    if args.metadata().help_mode {
-        return Ok(CommandOutcome::Help);
-    }
-    // Validate that no unexpected arguments remain (e.g. a stray trailing token).
-    check_unconsumed_args(args)?;
-    session_cmd::run_ask(
-        &session_name,
-        question.as_deref(),
-        &model,
-        limit,
-        all,
-        max_tokens,
-    )
-    .map_err(|e| RunError::Runtime(e.to_string()))?;
-    Ok(CommandOutcome::Done)
 }
 
 fn parse_tool_call_rate(raw: &str) -> Result<Option<RateLimit>, RunError> {
