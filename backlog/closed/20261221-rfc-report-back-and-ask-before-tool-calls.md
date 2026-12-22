@@ -171,7 +171,9 @@ nothing acts on the difference. Whether the turn should end with an
 
 ## Outcome
 
-<!-- NOKORI_TODO: the one section written later, when `nokori close` moves
-this file. It stays empty while the RFC is open, this comment and all, and
-the comment is deleted in the same edit that writes the section -- which is
-the close, since `close` refuses a file whose outcome is still empty. -->
+Rejected. The flag is not expected to be used much, and needing to spell out
+a fine-grained flag every time is poor usability: a turn that behaves
+differently only because the human remembered `--ask` asks more of the human
+than it gives. The decline on the first response already covers the
+unexpected-question case without a flag, and a question in the reply is left
+to the model's own choice of words.
