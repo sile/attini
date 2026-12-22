@@ -553,7 +553,6 @@ pub fn run(cfg: TellConfig, cont: Continuation) -> io::Result<TellOutcome> {
             (InvocationEndReason::SessionToolCallExhausted, EXIT_ERROR)
         }
         Ok(Driven::MaxTurnsExhausted) => (InvocationEndReason::MaxTurns, EXIT_ERROR),
-        Ok(Driven::ToolsDeclined) => (InvocationEndReason::ToolsDeclined, EXIT_ERROR),
         Ok(Driven::TransportFailed(_)) => (InvocationEndReason::TransportError, EXIT_ERROR),
         Err(_) => (InvocationEndReason::Error, EXIT_ERROR),
     };
@@ -614,11 +613,6 @@ enum Driven {
     /// tell "ran out of turns, resume the work" apart from a genuine
     /// failure, and tell the model *why* the previous run stopped.
     MaxTurnsExhausted,
-    /// A `tell` turn's tool calls without content were declined until
-    /// [`MAX_CONSECUTIVE_DECLINES`] was reached with the model still
-    /// returning empty calls. Recorded as
-    /// [`InvocationEndReason::ToolsDeclined`].
-    ToolsDeclined,
     /// A model call failed at the transport layer before any assistant
     /// output for the turn was recorded. Recorded as
     /// [`InvocationEndReason::TransportError`] so a later `attini
@@ -925,6 +919,11 @@ fn drive(
     // content (its report) and the calls of that response have run, the
     // rest of the turn is ordinary work and is no longer declined.
     let mut decline_pending = decline_tools;
+    // Once the model has exhausted [`MAX_CONSECUTIVE_DECLINES`], the turn
+    // stops automating approval: every call of the response and of the
+    // rest of the turn is parked for the human instead of being run on a
+    // rule's say-so. See the decline-cap branch below.
+    let mut automation_paused = false;
 
     for _ in 0..cfg.max_turns {
         gate.begin_turn();
@@ -1024,32 +1023,35 @@ fn drive(
         // executed, and the loop calls the model again to get the report.
         // Once a response with content has been accepted, the rest of the
         // turn is ordinary work and is no longer declined. A model that
-        // keeps answering with an empty call is stopped at
-        // [`MAX_CONSECUTIVE_DECLINES`].
+        // keeps answering with an empty call is not stopped outright at
+        // [`MAX_CONSECUTIVE_DECLINES`]: the decline is the nudge, not the
+        // decision, so the response's calls are handed to the human with
+        // approval automation turned off for the rest of the turn.
         if should_decline_tools(decline_pending, &call_result.content) {
             if declined_count >= MAX_CONSECUTIVE_DECLINES {
                 eprintln!(
-                    "[decline] model returned no content and tool calls {} times; giving up",
+                    "[decline] model returned no content and tool calls {} times; \
+                     parking its calls for approval (auto-approval off for this turn)",
                     declined_count
                 );
-                // Recorded as [`InvocationEndReason::ToolsDeclined`] rather
-                // than `Completed`, so the stop is visible in the session
-                // log; a pending-free `approve` after it continues with the
-                // plain resume prompt.
-                return Ok(Driven::ToolsDeclined);
+                automation_paused = true;
+            } else {
+                declined_count += 1;
+                let content = tools_declined_result();
+                for tc in &call_result.tool_calls {
+                    append_tool(session, &mut messages, &tc.id, content.clone())?;
+                }
+                eprintln!(
+                    "[decline] tool calls declined: the model called tools without any content"
+                );
+                continue;
             }
-            declined_count += 1;
-            let content = tools_declined_result();
-            for tc in &call_result.tool_calls {
-                append_tool(session, &mut messages, &tc.id, content.clone())?;
-            }
-            eprintln!("[decline] tool calls declined: the model called tools without any content");
-            continue;
+        } else {
+            declined_count = 0;
+            // A response with content has been accepted: the model gave
+            // its report, so later responses of this turn are not declined.
+            decline_pending = decline_pending_after(decline_pending, false);
         }
-        declined_count = 0;
-        // A response with content has been accepted: the model gave its
-        // report, so later responses of this turn are not declined.
-        decline_pending = decline_pending_after(decline_pending, false);
 
         // Batch-approval state: every tool call in this turn that needs
         // human approval is parked here. Once the first one is seen we
@@ -1126,7 +1128,7 @@ fn drive(
                         // Left unanswered so the orphan-repair pass can
                         // cancel it in tool-call order on resume.
                     } else {
-                        match run_read_only(tc, executor) {
+                        match run_read_only(tc, executor, automation_paused) {
                             ReadOnlyDispatch::Done {
                                 summary,
                                 content,
@@ -1156,6 +1158,7 @@ fn drive(
                         &mut messages,
                         counters,
                         suspending,
+                        automation_paused,
                     )? {
                         parked.push(pending);
                         suspending = true;
@@ -1172,6 +1175,7 @@ fn drive(
                         counters,
                         suspending,
                         command_timeout(cfg),
+                        automation_paused,
                     )? {
                         parked.push(pending);
                         suspending = true;
@@ -2046,6 +2050,7 @@ fn dispatch_command(
     counters: &mut Counters,
     dry_run: bool,
     timeout: Option<Duration>,
+    auto_approval_paused: bool,
 ) -> io::Result<CommandDispatch> {
     let inv = match CommandInvocation::parse(&tc.arguments_json) {
         Ok(inv) => inv,
@@ -2061,6 +2066,7 @@ fn dispatch_command(
         }
     };
     let judgment = evaluate(layers, &inv.argv, authorization);
+    let judgment = pause_auto_approval(judgment, auto_approval_paused);
     let display = shell_escape_argv(&inv.argv);
     match judgment {
         Judgment::AutoApprove(dec) => {
@@ -2115,7 +2121,10 @@ fn dispatch_command(
             // read-only allow-list: a provably-safe invocation whose
             // path operands all resolve inside the granted roots runs
             // unattended, exactly as a built-in `allow` rule would.
-            if let Some(dec) = builtin_read_only_decision(executor, &inv.argv) {
+            // With auto-approval paused for the turn, it is parked too.
+            if let Some(dec) = builtin_read_only_decision(executor, &inv.argv)
+                && !auto_approval_paused
+            {
                 if !dry_run {
                     eprintln!("[command] auto-approve (built-in read-only): {display}");
                     append_auto_approval(session, &tc.id, ApprovalDecision::Approve, &dec)?;
@@ -2504,10 +2513,25 @@ enum ReadOnlyDispatch {
 /// so there is no permission gate here: a read either lands inside a
 /// known root or falls out of the workspace and is parked for one-shot
 /// approval.
-fn run_read_only(tc: &ToolCall, executor: &ToolExecutor) -> ReadOnlyDispatch {
+fn run_read_only(
+    tc: &ToolCall,
+    executor: &ToolExecutor,
+    auto_approval_paused: bool,
+) -> ReadOnlyDispatch {
     match ReadOnlyTool::parse(&tc.function_name, &tc.arguments_json) {
         Ok(inv) => {
             let args_summary = summarize_read_only(&inv);
+            // With auto-approval paused for the turn, even a read inside
+            // the workspace is parked: the model has demonstrated it calls
+            // tools without saying what it understands, and the human is
+            // the one who decides what runs in this turn.
+            if auto_approval_paused {
+                let preview = args_summary.clone();
+                return ReadOnlyDispatch::NeedsApproval {
+                    summary: format!("[{args_summary}] approval required"),
+                    preview,
+                };
+            }
             match executor.execute(inv.clone()) {
                 ToolOutcome::Ok(payload) => {
                     let mut summary = format!("[{args_summary}] ok");
@@ -2773,6 +2797,7 @@ fn dispatch_patch_unapproved(
     messages: &mut Vec<ChatMessage>,
     counters: &mut Counters,
     dry_run: bool,
+    auto_approval_paused: bool,
 ) -> io::Result<PatchDispatch> {
     let inv = match PatchInvocation::parse(&tc.arguments_json) {
         Ok(inv) => inv,
@@ -2811,6 +2836,10 @@ fn dispatch_patch_unapproved(
         patch_write_verdict(&inv, permission_layers, authorization, executor.root());
     let auto_approve = match write_verdict {
         WriteVerdict::Denied => false,
+        // With auto-approval paused for the turn, a rule or the
+        // git-tracked default parks the edit for the human instead of
+        // running it behind a silent call.
+        WriteVerdict::Allowed | WriteVerdict::Undecided if auto_approval_paused => false,
         WriteVerdict::Allowed => true,
         WriteVerdict::Undecided => preview.auto_approve,
     };
@@ -3246,6 +3275,17 @@ fn load_pending_or_err(session: &Session) -> io::Result<Vec<Pending>> {
 /// A model that answers every decline with another empty call must not
 /// loop forever.
 pub const MAX_CONSECUTIVE_DECLINES: usize = 3;
+
+/// Turn an auto-approve judgment into `Pending` while auto-approval is
+/// paused for the turn, so an `allow` rule does not run the command behind
+/// the human's back: it joins the pending set like a call that matched no
+/// rule. A deny rule is left alone -- it still rejects the call.
+fn pause_auto_approval(judgment: Judgment, auto_approval_paused: bool) -> Judgment {
+    match judgment {
+        Judgment::AutoApprove(_) if auto_approval_paused => Judgment::Pending,
+        other => other,
+    }
+}
 
 /// Whether a response's tool calls are declined. Only a `tell`-sourced
 /// turn's first response declines them, and only when the response has no
@@ -4524,6 +4564,41 @@ mod tests {
     }
 
     #[test]
+    fn pause_auto_approval_parks_an_allow_but_keeps_a_deny() {
+        let dec = AutoDecision {
+            scope: RuleScope::Session,
+            args_prefix: vec!["cargo".to_string()],
+            allowed: true,
+            matches: Vec::new(),
+        };
+        // Without a pause the allow stands.
+        assert!(matches!(
+            pause_auto_approval(Judgment::AutoApprove(dec.clone()), false),
+            Judgment::AutoApprove(_)
+        ));
+        // With a pause the allow becomes a pending call for the human.
+        assert!(matches!(
+            pause_auto_approval(Judgment::AutoApprove(dec), true),
+            Judgment::Pending
+        ));
+        // A deny rule still rejects, paused or not.
+        let deny = AutoDecision {
+            scope: RuleScope::Session,
+            args_prefix: vec!["rm".to_string()],
+            allowed: false,
+            matches: Vec::new(),
+        };
+        assert!(matches!(
+            pause_auto_approval(Judgment::AutoDeny(deny.clone()), true),
+            Judgment::AutoDeny(_)
+        ));
+        assert!(matches!(
+            pause_auto_approval(Judgment::AutoDeny(deny), false),
+            Judgment::AutoDeny(_)
+        ));
+    }
+
+    #[test]
     fn decline_applies_only_to_the_first_response_of_a_tell_turn() {
         // Declined: the report is still owed, so the next response is
         // still subject to decline.
@@ -5003,10 +5078,35 @@ mod tests {
             function_name: "read".to_string(),
             arguments_json: format!(r#"{{"path":"{}"}}"#, cwd_file.display()),
         };
-        match run_read_only(&tc, &executor) {
+        match run_read_only(&tc, &executor, false) {
             ReadOnlyDispatch::NeedsApproval { summary, preview } => {
                 assert!(summary.contains("approval required"), "{summary}");
                 assert!(preview.contains("outside workspace"), "{preview}");
+            }
+            ReadOnlyDispatch::Done { content, .. } => {
+                panic!("expected approval request, got: {content}")
+            }
+        }
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn paused_auto_approval_parks_even_an_in_workspace_read() {
+        // With auto-approval paused for the turn, a read inside the
+        // workspace is parked too: the human decides, not the executor.
+        let workspace =
+            std::env::temp_dir().join(format!("attini-read-paused-ws-{}", std::process::id()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("note.txt"), "hi").unwrap();
+        let executor = ToolExecutor::new(&workspace, Vec::new(), "t".to_string()).unwrap();
+        let tc = ToolCall {
+            id: "call_p".to_string(),
+            function_name: "read".to_string(),
+            arguments_json: r#"{"path":"note.txt"}"#.to_string(),
+        };
+        match run_read_only(&tc, &executor, true) {
+            ReadOnlyDispatch::NeedsApproval { summary, .. } => {
+                assert!(summary.contains("approval required"), "{summary}");
             }
             ReadOnlyDispatch::Done { content, .. } => {
                 panic!("expected approval request, got: {content}")
