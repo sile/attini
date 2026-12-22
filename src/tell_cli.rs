@@ -920,6 +920,11 @@ fn drive(
     // (`tell`-sourced turns only). Capped so a model that keeps answering
     // with an empty call cannot loop forever.
     let mut declined_count: usize = 0;
+    // Whether a response may still be declined. Only the first response
+    // of a `tell` turn is declined: once the model has answered with
+    // content (its report) and the calls of that response have run, the
+    // rest of the turn is ordinary work and is no longer declined.
+    let mut decline_pending = decline_tools;
 
     for _ in 0..cfg.max_turns {
         gate.begin_turn();
@@ -1011,15 +1016,17 @@ fn drive(
             return Ok(Driven::Completed);
         }
 
-        // A `tell` turn whose response calls tools without any content
-        // is declined: the model has not said what it understood or what
-        // it is about to do, and the human has no chance to notice a
-        // misunderstanding before the calls run. Each call is answered
-        // with a synthetic `tool` result, nothing is executed, and the
-        // loop calls the model again to get the report. A model that
+        // The first response of a `tell` turn that calls tools without
+        // any content is declined: the model has not said what it
+        // understood or what it is about to do, and the human has no
+        // chance to notice a misunderstanding before the calls run. Each
+        // call is answered with a synthetic `tool` result, nothing is
+        // executed, and the loop calls the model again to get the report.
+        // Once a response with content has been accepted, the rest of the
+        // turn is ordinary work and is no longer declined. A model that
         // keeps answering with an empty call is stopped at
         // [`MAX_CONSECUTIVE_DECLINES`].
-        if should_decline_tools(decline_tools, &call_result.content) {
+        if should_decline_tools(decline_pending, &call_result.content) {
             if declined_count >= MAX_CONSECUTIVE_DECLINES {
                 eprintln!(
                     "[decline] model returned no content and tool calls {} times; giving up",
@@ -1040,6 +1047,9 @@ fn drive(
             continue;
         }
         declined_count = 0;
+        // A response with content has been accepted: the model gave its
+        // report, so later responses of this turn are not declined.
+        decline_pending = decline_pending_after(decline_pending, false);
 
         // Batch-approval state: every tool call in this turn that needs
         // human approval is parked here. Once the first one is seen we
@@ -3342,11 +3352,20 @@ fn load_pending_or_err(session: &Session) -> io::Result<Vec<Pending>> {
 pub const MAX_CONSECUTIVE_DECLINES: usize = 3;
 
 /// Whether a response's tool calls are declined. Only a `tell`-sourced
-/// turn declines them, and only when the response has no content: a
-/// response with one sentence is the model's reading of the prompt, and
-/// the human can already see it.
+/// turn's first response declines them, and only when the response has no
+/// content: a response with one sentence is the model's reading of the
+/// prompt, and the human can already see it. Once a response with content
+/// has been accepted, `decline_tools` is false for the rest of the turn.
 fn should_decline_tools(decline_tools: bool, content: &str) -> bool {
     decline_tools && content.trim().is_empty()
+}
+
+/// Whether the *next* response of the turn may still be declined. A
+/// response that was declined keeps declines open (the report is still
+/// owed); a response that was accepted (content, or declined-not) closes
+/// them for the rest of the turn.
+fn decline_pending_after(decline_pending: bool, declined: bool) -> bool {
+    decline_pending && declined
 }
 
 /// The synthetic `tool` result returned for a tool call declined because
@@ -4645,6 +4664,18 @@ mod tests {
         assert!(!should_decline_tools(true, "I will read the file first."));
         // An approve turn never declines.
         assert!(!should_decline_tools(false, ""));
+    }
+
+    #[test]
+    fn decline_applies_only_to_the_first_response_of_a_tell_turn() {
+        // Declined: the report is still owed, so the next response is
+        // still subject to decline.
+        assert!(decline_pending_after(true, true));
+        // Accepted (a response with content, or a response with no tool
+        // calls): the decline is closed for the rest of the turn.
+        assert!(!decline_pending_after(true, false));
+        assert!(!decline_pending_after(false, true));
+        assert!(!decline_pending_after(false, false));
     }
 
     #[test]
