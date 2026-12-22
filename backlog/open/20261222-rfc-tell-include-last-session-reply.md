@@ -5,8 +5,8 @@
 `attini tell` gains an option that takes the path of another session's
 directory and appends that session's last reply (`attini last` content) to
 this turn's prompt as auxiliary content, in the same way `--stdin` appends
-its text. The option is named `--quote` (the name is provisional; see Open
-questions) and is repeatable if more than one session should be quoted. The
+its text. The option is named `--quote` (see Open questions for the name
+comparison) and is repeatable if more than one session should be quoted. The
 human no longer has to pipe `attini last -s NAME` into `attini tell --stdin`
 or `cd` between session directories to carry the context over.
 
@@ -38,13 +38,13 @@ piped text -- just without the piping and the directory change.
 
 ### The option
 
-`attini tell` gains `--quote PATH` (name provisional), where `PATH` is the
-path of a session directory -- the `.attini/<NAME>` directory itself, not a
-session name. Repeatable: `--quote` may be given more than once, and the
-replies are appended in the order the flags appear, like `--image`.
+`attini tell` gains `--quote PATH`, where `PATH` is the path of a session
+directory -- the `.attini/<NAME>` directory itself, not a session name.
+Repeatable: `--quote` may be given more than once, and the replies are
+appended in the order the flags appear, like `--image`.
 
-The option is short or absent? No short flag is proposed until the name is
-settled.
+No short flag is proposed: the name is the settled face of the option, and a
+short form can be added later if one is wanted and letters are unused.
 
 ### What it does
 
@@ -72,7 +72,9 @@ A `--quote` path that is missing or is not a session directory (no
 `conversation.jsonl`) is an error that names the path, not a silent skip: the
 human typed the path, and a typo would otherwise drop the context the prompt
 was relying on. A session with no last reply yet is an error too, for the
-same reason (nothing will be quoted), or a warning -- see Open questions.
+same reason (nothing will be quoted), and so is a session that is waiting
+for approval: `attini last` prints the pending requests rather than a
+reply, so there is no reply to quote.
 
 `--quote` does not acquire the quoted session's `LOCK`, and does not write to
 it: it is a read, the same as `attini last`.
@@ -116,29 +118,43 @@ The option makes the choice explicit.
 
 ## Open questions
 
-The option name. `--quote` reads as "quote this text", which fits a path to
-another session's last reply less well than the rest. Candidates:
+The option name. Settled on `--quote PATH` after comparing the
+candidates:
 
-- `--quote PATH` -- quote another session's last reply.
-- `--last PATH` -- the last reply of the session at PATH.
-- `--include PATH` / `--include-last PATH` -- append the last reply from
-  PATH.
-- `--context PATH` -- too broad; it sounds like any state.
-
-The name is the one thing the option is known by, so it is worth settling
-before the rest of the design is built. A short flag, if any, depends on
-it.
+- `--quote PATH` -- quote another session's last reply. Names the action
+  (quote) and the thing quoted (the reply); the fact that the value is a
+  path is in the option's type, not its name. A short form, if any, is
+  taken at implementation time once the unused letters are checked.
+- `--last PATH` -- rejected: it shares a name with the `attini last`
+  subcommand and invites the reading "resend the last turn" rather than
+  "use the last reply of that session".
+- `--include PATH` / `--include-last PATH` -- rejected: generic; the name
+  does not say what is included and collides with any future include.
+- `--context PATH` -- rejected: too broad; it sounds like any state.
+- `--from PATH` / `--from-session PATH` -- rejected: does not say what is
+  taken from it.
 
 Should a `--quote` path with no last reply be an error or a warning? An
-error matches "the human typed the path and expects context"; a warning
-glues better with a prompt that might be run before the other session has
-replied. The expectation is an error, since a silent drop of quoted context
-is the failure the option exists to avoid.
+error: a silent drop of quoted context is the failure the option exists
+to avoid.
+
+What if the quoted session is waiting for approval? The error case is
+settled: `attini last` prints the pending approval requests instead of a
+reply (`LAST_WAITING_FOR_APPROVAL` lines), so a `--quote` of such a session
+has no reply to quote. It is an error that names the path and says the
+session is waiting for approval, matching the "no silent drop" rule above.
+
+How large may a quoted reply be? `--stdin` caps its input at
+`MAX_STDIN_BYTES` (1 MiB) and an assistant reply is unbounded (no summary
+cutoff in `load_last_turn_reply`). A per-reply cap comparable to
+`MAX_STDIN_BYTES`, applied to each `--quote` block and named in the error,
+is the default; the exact limit is set at implementation time.
 
 Should `--quote` accept a session name as well as a path (e.g. a name
-without a path separator is read as `.attini/<NAME>`)? Convenient within
-the workspace, but two ways to name one thing; the path-only form is the
-one that covers the cross-directory case, and the in-workspace case is
+without a path separator is read as `.attini/<NAME>`)? No: it is read as a
+path, and a bare name like `main` is not a session directory. Convenient
+within the workspace, but two ways to name one thing; the path-only form is
+the one that covers the cross-directory case, and the in-workspace case is
 `attini last -s NAME | attini tell --stdin`.
 
 ## Outcome
