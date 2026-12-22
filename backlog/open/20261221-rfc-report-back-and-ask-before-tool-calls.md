@@ -139,10 +139,12 @@ for a report and maybe a question, and there is no one-shot way to act.
 With `--ask` the default stays "act", which is what today's scripts and
 prompts already expect.
 
-**A separate subcommand, `attini ask`.** `attini ask` already exists and
-means something else: a summariser-model read-only question about the
-session's state. `--ask` is a turn in the conversation with the model that
-is acting, so it belongs on `tell`, which is the command that starts a turn.
+**A separate subcommand, `attini ask`.** `attini ask` meant something else
+(a summariser-model read-only question about the session's state) and has
+since been removed, see
+[20261222-rfc-remove-ask-command](../closed/20261222-rfc-remove-ask-command.md).
+`--ask` is a turn in the conversation with the model that is acting, so it
+belongs on `tell`, which is the command that starts a turn.
 
 **A prompt instruction that says "do not call tools" with the tools still
 defined.** Cheapest to implement, but the tools are still in the request,
