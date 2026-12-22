@@ -146,7 +146,7 @@ export DEEPSEEK_API_KEY=sk-...
 ### Tell CLI (`attini tell`)
 
 ```sh
-attini tell [--max-tokens N] [--temperature N] [--command-timeout N] [--stdin] "<PROMPT>"
+attini tell [--max-tokens N] [--temperature N] [--command-timeout N] [--stdin] [--quote PATH]... "<PROMPT>"
 
 attini approve [-s NAME] [--grant oneshot|session|workspace] [--command-timeout N]
 ```
@@ -156,6 +156,15 @@ clearly marked `--- stdin ---` block, so small pasted fragments need no temp
 file. When stdin is a terminal it prints a note and reads interactively until
 EOF (Ctrl+D); Ctrl+C cancels. It caps input at 1 MiB and warns when stdin is
 empty.
+
+`--quote PATH` / `-q PATH` appends another session's last reply (what
+`attini last` prints) to the prompt as a `--- <PATH> last reply ---` block, so
+context from a session in another directory is carried over without `cd` and a
+pipe. `PATH` is a session directory (`.attini/<NAME>`), not a session name;
+repeat the flag to quote several sessions. The blocks come in flag order,
+before any `--stdin` block. The quoted session is read, not locked or written.
+It is an error if `PATH` is not a session directory, has no reply yet, is
+waiting for approval, or has a reply over 1 MiB.
 
 Extra positional tokens are now rejected as a usage error (`attini tell hello
 world` fails instead of silently dropping `world`), so multi-word prompts must
@@ -441,6 +450,8 @@ sending half of a hand-off between sessions:
 ```sh
 attini last -s main
 attini -s main last | (cd ../other-repo && attini tell --stdin "Continue.")
+# or, without the pipe:
+(cd ../other-repo && attini tell --quote ../this-repo/.attini/main "Continue.")
 ```
 
 ## Environment variables

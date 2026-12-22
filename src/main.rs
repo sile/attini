@@ -1,7 +1,8 @@
 use std::io::{IsTerminal, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use attini::session;
 use attini::session_cmd;
 use attini::tell_cli::{self, Continuation, PromptOrigin, RateLimit, TellConfig};
 
@@ -31,6 +32,11 @@ const MAX_TURNS_ENV: &str = "ATTINI_MAX_TURNS";
 /// Cap on how many bytes `--stdin` may contribute to the prompt, to avoid
 /// bloating the user message with an unbounded paste.
 const MAX_STDIN_BYTES: usize = 1024 * 1024;
+
+/// Cap on how many bytes one `--quote` reply (the joined assistant records
+/// of the quoted session) may contribute to the prompt. Compared against the
+/// reply text itself, before it is wrapped in its marker block.
+const MAX_QUOTE_BYTES: usize = 1024 * 1024;
 
 // String forms of the tool-call cap defaults, exposed here because
 // noargs' `default()` needs a `&'static str`. Kept in sync with the
@@ -97,6 +103,68 @@ impl From<noargs::Error> for RunError {
 /// begins.
 fn append_stdin_aux(prompt: String, stdin_text: &str) -> String {
     format!("{prompt}\n\n--- stdin ---\n{stdin_text}\n--- end stdin ---")
+}
+
+/// Append one quoted session's last reply to the prompt, wrapped in a marker
+/// block whose header carries the path as the human wrote it. The header is
+/// what keeps two quoted replies distinguishable.
+fn append_quote_aux(prompt: String, path: &str, reply_text: &str) -> String {
+    format!("{prompt}\n\n--- {path} last reply ---\n{reply_text}\n--- end {path} last reply ---")
+}
+
+/// Read one `--quote` session's last reply: validate that `path` is a
+/// session directory with a reply to quote, then return the reply text.
+///
+/// Errors name the path when it is not a directory, has no
+/// `conversation.jsonl`, is waiting for approval (there is no reply to
+/// quote; `attini last` prints the pending requests instead), has no reply
+/// yet, or has a reply larger than [`MAX_QUOTE_BYTES`]. Reads the session
+/// directory without taking its `LOCK` and without writing to it.
+fn read_quote_reply(path: &str) -> Result<String, RunError> {
+    let dir = Path::new(path);
+    if !dir.is_dir() {
+        return Err(RunError::Runtime(format!(
+            "--quote {path}: not a session directory"
+        )));
+    }
+    let conversation = dir.join("conversation.jsonl");
+    if !conversation.is_file() {
+        return Err(RunError::Runtime(format!(
+            "--quote {path}: no conversation.jsonl; not a session directory"
+        )));
+    }
+    let pending = session::read_pending_summary(&dir.join("pending.json"))
+        .map_err(|e| RunError::Runtime(format!("--quote {path}: {e}")))?;
+    if !pending.unwrap_or_default().is_empty() {
+        return Err(RunError::Runtime(format!(
+            "--quote {path}: session is waiting for approval; there is no reply to quote"
+        )));
+    }
+    let reply = session::load_last_turn_reply(&conversation)
+        .map_err(|e| RunError::Runtime(format!("--quote {path}: {e}")))?;
+    if reply.is_empty() {
+        return Err(RunError::Runtime(format!("--quote {path}: no reply yet")));
+    }
+    let text = reply.join("\n\n");
+    if text.len() > MAX_QUOTE_BYTES {
+        return Err(RunError::Runtime(format!(
+            "--quote {path}: last reply is {len} bytes, over the {MAX_QUOTE_BYTES} byte limit; \
+             quote a shorter reply",
+            len = text.len()
+        )));
+    }
+    Ok(text)
+}
+
+/// Read the `--quote` replies in the order the flags were given. Each path
+/// is validated and read up front, before any model call starts and before
+/// `--stdin` is read.
+fn read_quote_auxiliary(paths: &[String]) -> Result<Vec<(String, String)>, RunError> {
+    let mut out = Vec::with_capacity(paths.len());
+    for path in paths {
+        out.push((path.clone(), read_quote_reply(path)?));
+    }
+    Ok(out)
 }
 
 /// Read the `--stdin` auxiliary prompt content. Reads until EOF, so a
@@ -337,6 +405,27 @@ fn try_run_tell(args: &mut noargs::RawArgs) -> Result<CommandOutcome, RunError> 
         .take(args)
         .is_present();
 
+    // `--quote` is repeatable, collected in the shape `--image` uses: the
+    // order is the order the flags were written, and the order the replies
+    // reach the prompt. The value is a session directory path -- the
+    // `.attini/<NAME>` directory itself, not a session name -- so a session
+    // in another working directory can be quoted by its path.
+    let mut quotes: Vec<String> = Vec::new();
+    let quote_opt = noargs::opt("quote").short('q').ty("PATH").doc(
+        "Append another session's last reply (what `attini last` prints) to this turn's \
+         prompt as a `--- <PATH> last reply ---` block. PATH is a session directory \
+         (`.attini/<NAME>`), not a session name. Repeatable; blocks appear in flag order, \
+         before any `--stdin` block. Errors if PATH is not a session directory, has no \
+         reply yet, is waiting for approval, or has a reply over 1 MiB. Read-only: no \
+         LOCK is taken on the quoted session.",
+    );
+    while let Some(o) = quote_opt
+        .take(args)
+        .present_and_then(|o| o.value().parse::<String>())?
+    {
+        quotes.push(o);
+    }
+
     let prompt: Option<String> = noargs::arg("[PROMPT]")
         .doc("User prompt for this turn")
         .example("List the files in src/")
@@ -361,6 +450,10 @@ fn try_run_tell(args: &mut noargs::RawArgs) -> Result<CommandOutcome, RunError> 
             ));
         }
     };
+    let mut p = p;
+    for (path, reply) in read_quote_auxiliary(&quotes)? {
+        p = append_quote_aux(p, &path, &reply);
+    }
     let p = if use_stdin {
         match read_stdin_auxiliary()? {
             Some(text) => append_stdin_aux(p, &text),
@@ -754,5 +847,108 @@ mod tests {
             out,
             "summarise\n\n--- stdin ---\nthe quick brown fox\n--- end stdin ---"
         );
+    }
+
+    #[test]
+    fn append_quote_aux_wraps_content_with_path() {
+        let out = append_quote_aux("continue".to_string(), "../other/.attini/main", "done");
+        assert_eq!(
+            out,
+            "continue\n\n--- ../other/.attini/main last reply ---\ndone\n--- end ../other/.attini/main last reply ---"
+        );
+    }
+
+    #[test]
+    fn quote_blocks_precede_the_stdin_block() {
+        let p = append_quote_aux("go".to_string(), "a/.attini/main", "r1");
+        let p = append_quote_aux(p, "b/.attini/main", "r2");
+        let p = append_stdin_aux(p, "pasted");
+        assert_eq!(
+            p,
+            "go\n\n--- a/.attini/main last reply ---\nr1\n--- end a/.attini/main last reply ---\n\n--- b/.attini/main last reply ---\nr2\n--- end b/.attini/main last reply ---\n\n--- stdin ---\npasted\n--- end stdin ---"
+        );
+    }
+
+    #[test]
+    fn read_quote_reply_errors_for_a_missing_path() {
+        let err = read_quote_reply("/nonexistent/attini-quote-test").unwrap_err();
+        match err {
+            RunError::Runtime(msg) => assert!(msg.contains("not a session directory"), "{msg}"),
+            _ => panic!("expected Runtime error"),
+        }
+    }
+
+    #[test]
+    fn read_quote_reply_returns_the_last_turn_reply() {
+        let dir = std::env::temp_dir().join(format!("attini-quote-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conversation = dir.join("conversation.jsonl");
+        std::fs::write(
+            &conversation,
+            concat!(
+                r#"{"kind":"user","ts":1,"text":"hi"}"#,
+                "\n",
+                r#"{"kind":"assistant","ts":2,"content":"first","tool_calls":[]}"#,
+                "\n",
+                r#"{"kind":"user","ts":3,"text":"again"}"#,
+                "\n",
+                r#"{"kind":"assistant","ts":4,"content":"the last reply","tool_calls":[]}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let reply = read_quote_reply(dir.to_str().unwrap()).unwrap_or_else(|e| match e {
+            RunError::Runtime(msg) => panic!("{msg}"),
+            RunError::Usage(e) => panic!("{e:?}"),
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(reply, "the last reply");
+    }
+
+    #[test]
+    fn read_quote_reply_errors_when_the_session_is_waiting_for_approval() {
+        let dir =
+            std::env::temp_dir().join(format!("attini-quote-pending-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("conversation.jsonl"),
+            concat!(
+                r#"{"kind":"user","ts":1,"text":"hi"}"#,
+                "\n",
+                r#"{"kind":"assistant","ts":2,"content":"done","tool_calls":[]}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        // A pending.json with one parked call is all `read_pending_summary`
+        // needs to report the session as waiting.
+        std::fs::write(
+            dir.join("pending.json"),
+            r#"[{"call_id":"c1","tool_kind":"command","function_name":"command","arguments_json":"{}","preview":"ls","ts":3}]"#,
+        )
+        .unwrap();
+        let err = read_quote_reply(dir.to_str().unwrap()).unwrap_err();
+        let _ = std::fs::remove_dir_all(&dir);
+        match err {
+            RunError::Runtime(msg) => assert!(msg.contains("waiting for approval"), "{msg}"),
+            _ => panic!("expected Runtime error"),
+        }
+    }
+
+    #[test]
+    fn read_quote_reply_errors_when_there_is_no_reply_yet() {
+        let dir =
+            std::env::temp_dir().join(format!("attini-quote-empty-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("conversation.jsonl"), "").unwrap();
+        let err = read_quote_reply(dir.to_str().unwrap()).unwrap_err();
+        let _ = std::fs::remove_dir_all(&dir);
+        match err {
+            RunError::Runtime(msg) => assert!(msg.contains("no reply yet"), "{msg}"),
+            _ => panic!("expected Runtime error"),
+        }
     }
 }
