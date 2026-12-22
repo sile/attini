@@ -37,12 +37,12 @@ a command whose role is "the other, smaller way to ask" is not worth the
 second code path; removing it is simpler.
 
 Its one distinct strength -- asking about a session without writing to it --
-does not carry far either. `attini tell` can also be asked while a session
-is running (the turn is queued/recorded, not blocked), so watching a session
-by asking is not something `ask` alone offers. And the follow-up Q&A cache
-that was meant to make `ask` good for that is keyed to the observed records:
-a session that is still working changes its transcript on nearly every
-attempt, so the fingerprint flips, the cache resets, and a follow-up
+comes with a limit that makes it awkward for watching a session. `attini
+tell` takes the session `LOCK`, so it cannot be used while a session is
+running; `ask` is read-only and can be asked mid-turn. But the follow-up Q&A
+cache that was meant to make `ask` good for that is keyed to the observed
+records: a session that is still working changes its transcript on nearly
+every attempt, so the fingerprint flips, the cache resets, and a follow-up
 question cannot build on the previous answer. In the situation where
 monitoring matters most, the cache is the part that does not help.
 
