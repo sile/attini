@@ -9,7 +9,7 @@ mid-turn without an end line for a signal that can be caught; `resume_prompt_for
 tells a later `approve` that the previous turn was interrupted; and the
 process still dies from the signal itself (shell `$?` reports it as killed
 by signal). Carries out
-[20261220-rfc-signal-interrupted-session-record](20261220-rfc-signal-interrupted-session-record.md).
+[20261220-rfc-signal-interrupted-session-record](../closed/20261220-rfc-signal-interrupted-session-record.md).
 
 ## Steps
 

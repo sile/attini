@@ -179,7 +179,29 @@ testing will show.
 
 ## Outcome
 
-<!-- NOKORI_TODO: the one section written later, when `nokori close` moves
-this file. It stays empty while the RFC is open, this comment and all, and
-the comment is deleted in the same edit that writes the section -- which is
-the close, since `close` refuses a file whose outcome is still empty. -->
+Accepted. Implemented in commit `e64c3f9` (PR #6, "tell: record a turn
+interrupted by SIGINT or SIGTERM"), carried out by plan
+`20261223-plan-signal-interrupted-session-record`.
+
+`InvocationEndReason::InterruptedBySignal` (`interrupted_by_signal`) and the
+optional `signal` field are in `src/session.rs`. `src/signal.rs` installs
+`sigaction` handlers for SIGINT and SIGTERM writing to an `AtomicI32`.
+`tell_cli::run` installs them at the start of an invocation; on
+`Driven::Interrupted(signal)` it writes `MetricsSnapshot` then
+`InvocationEnd`, prints one stderr line, restores `SIG_DFL` and re-raises
+with `kill(getpid(), signal)`, so the process still dies by the signal.
+`resume_prompt_for` gained the `InterruptedBySignal` message.
+
+The open questions were settled as follows. SIGQUIT is out of scope: only
+SIGINT and SIGTERM are caught. A signal during a model stream cuts the
+stream, kills curl, and writes no `Assistant` record, rather than finishing
+the partial reply. A signal during a tool child kills the child's group with
+the existing timeout path (`SIGTERM`, then `SIGKILL` after one second),
+records the tool result with `termination_reason: "interrupted"`, then
+returns `Driven::Interrupted`, rather than killing the group and dropping
+the output. The polling points are the `drive` loop head, the curl stream
+read (which also treats `EINTR` as an interruption), and the child wait.
+`attini status` and `attini last` display unchanged; `signal` is omitted
+from JSON when absent, and both parse sites accept an old `invocation_end`
+line without it. One `command-timeout.md` note and one README bullet were
+added for the `interrupted` termination reason and the signal end.
