@@ -67,6 +67,9 @@ fn resolve_chat_completions_url() -> io::Result<String> {
 ///   blind retry.
 /// - [`CurlError::Unavailable`] means the request could not even be
 ///   attempted (missing/empty API key, bad base URL).
+/// - [`CurlError::Interrupted`] means SIGINT/SIGTERM arrived while the
+///   response stream was being read: the stream was cut, curl was
+///   killed, and no assistant output is recorded for the partial reply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CurlError {
     /// Transient transport failure; safe to re-issue.
@@ -75,6 +78,8 @@ pub enum CurlError {
     Http(String),
     /// Missing credentials or invalid configuration.
     Unavailable(String),
+    /// A signal arrived while the response stream was being read.
+    Interrupted(i32),
 }
 
 impl CurlError {
@@ -84,10 +89,24 @@ impl CurlError {
         matches!(self, CurlError::Transport(_))
     }
 
+    /// True when the stream was cut because a signal arrived.
+    pub fn is_interrupted(&self) -> bool {
+        matches!(self, CurlError::Interrupted(_))
+    }
+
+    /// The signal number that cut the stream, when [`Self::is_interrupted`].
+    pub fn interrupted_signal(&self) -> Option<i32> {
+        match self {
+            CurlError::Interrupted(signal) => Some(*signal),
+            _ => None,
+        }
+    }
+
     /// The human-readable message (without the class prefix).
     pub fn message(&self) -> &str {
         match self {
             CurlError::Transport(m) | CurlError::Http(m) | CurlError::Unavailable(m) => m,
+            CurlError::Interrupted(_) => "interrupted by signal",
         }
     }
 }
@@ -177,7 +196,17 @@ pub fn call(request: &ChatRequest, sinks: &mut ProgressSinks<'_>) -> Result<Call
         .stdout
         .take()
         .expect("stdout was piped when spawning curl");
-    let (assembly, raw_body) = decode_sse_stream(stdout, sinks)?;
+    let streamed = decode_sse_stream(stdout, sinks);
+    if let Err(err) = &streamed
+        && err.is_interrupted()
+    {
+        // Kill curl and reap it before returning: the stream is abandoned
+        // and no `Assistant` record will be written for the partial reply.
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(err.clone());
+    }
+    let (assembly, raw_body) = streamed?;
 
     let mut stderr = child
         .stderr
@@ -247,9 +276,22 @@ fn decode_sse_stream<R: Read>(
     let mut raw_body = Vec::new();
 
     loop {
-        let filled = br
-            .fill_buf()
-            .map_err(|e| CurlError::Transport(format!("failed to read response: {e}")))?;
+        if let Some(signal) = crate::signal::pending() {
+            return Err(CurlError::Interrupted(signal));
+        }
+        let filled = match br.fill_buf() {
+            Ok(filled) => filled,
+            Err(e) => {
+                // The read is interrupted by the signal's `EINTR` before
+                // the flag check at the top of the loop can see it.
+                if let Some(signal) = crate::signal::pending() {
+                    return Err(CurlError::Interrupted(signal));
+                }
+                return Err(CurlError::Transport(format!(
+                    "failed to read response: {e}"
+                )));
+            }
+        };
         if filled.is_empty() {
             break;
         }
@@ -419,6 +461,19 @@ mod tests {
             CurlError::Http("API request failed: The model `x` does not exist.".to_string())
         );
         assert!(!err.is_retryable());
+    }
+
+    #[test]
+    fn interrupted_error_is_not_retryable_and_names_the_signal() {
+        let err = CurlError::Interrupted(2);
+        assert!(!err.is_retryable());
+        assert!(err.is_interrupted());
+        assert_eq!(err.interrupted_signal(), Some(2));
+        assert_eq!(
+            CurlError::Transport("x".to_string()).interrupted_signal(),
+            None
+        );
+        assert_eq!(CurlError::Interrupted(2).message(), "interrupted by signal");
     }
 
     #[test]

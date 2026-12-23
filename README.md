@@ -234,6 +234,10 @@ on" — however the stop happened:
 - **No pending call** (the loop hit `DEFAULT_MAX_TURNS`): a fixed continuation
   message is appended and the turn continues, so the session — its context and
   the model's understanding — carries over.
+- **Interrupted by a signal** (SIGINT or SIGTERM): the turn is recorded as
+  `interrupted_by_signal` with the signal name, and `approve` continues with a
+  message telling the model the previous turn was interrupted, so it checks
+  what was already done before repeating it.
 
 The message printed when the turn cap is reached names `approve` directly, so
 the two paths stay connected:

@@ -76,8 +76,9 @@ child releases the pipes promptly.
 `run_command_sync` derives `termination_reason` in this order:
 
 1. `output.timed_out` -> `"timeout"`
-2. `status.code().is_some()` -> `"exited"`
-3. otherwise -> `"signaled"`
+2. `output.interrupted` (killed because SIGINT/SIGTERM was pending) -> `"interrupted"`
+3. `status.code().is_some()` -> `"exited"`
+4. otherwise -> `"signaled"`
 
 `command_result_json` needs no new fields; it already emits `termination_reason`.
 The `command` tool description now says the runtime is capped (default 180 s)

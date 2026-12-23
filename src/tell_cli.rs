@@ -473,6 +473,11 @@ pub fn resume_prompt_for(last: Option<InvocationEndReason>) -> &'static str {
              Continue the work you were doing when you were interrupted; do not ask for \
              confirmation unless something is genuinely ambiguous."
         }
+        Some(InvocationEndReason::InterruptedBySignal) => {
+            "The previous turn was interrupted by a signal before it finished. \
+             Continue the work you were doing, but check what was already done \
+             before repeating it."
+        }
         _ => RESUME_PROMPT,
     }
 }
@@ -496,6 +501,11 @@ pub fn run(cfg: TellConfig, cont: Continuation) -> io::Result<TellOutcome> {
     {
         cfg.model = model;
     }
+    // Install the SIGINT/SIGTERM handler before anything is written: a
+    // signal that arrives after `InvocationStart` is recorded as an
+    // `interrupted_by_signal` end; one before it leaves the session
+    // untouched and kills the process by the default disposition.
+    crate::signal::install();
     // Canonicalise the persistent extra_read_paths (from
     // Build the executor, then load the persistent permissions into it:
     // the canonicalised extra read roots (from `read` rules) and the
@@ -543,18 +553,26 @@ pub fn run(cfg: TellConfig, cont: Continuation) -> io::Result<TellOutcome> {
     let mut counters = Counters::default();
     let outcome = drive(&mut session, &mut executor, &cfg, cont, &mut counters);
 
-    let (reason, exit_code) = match &outcome {
-        Ok(Driven::Completed) => (InvocationEndReason::Completed, EXIT_OK),
+    let (reason, exit_code, signal) = match &outcome {
+        Ok(Driven::Completed) => (InvocationEndReason::Completed, EXIT_OK, None),
         Ok(Driven::AwaitingApproval) => (
             InvocationEndReason::AwaitingApproval,
             EXIT_AWAITING_APPROVAL,
+            None,
         ),
-        Ok(Driven::SessionToolCallExhausted) => {
-            (InvocationEndReason::SessionToolCallExhausted, EXIT_ERROR)
-        }
-        Ok(Driven::MaxTurnsExhausted) => (InvocationEndReason::MaxTurns, EXIT_ERROR),
-        Ok(Driven::TransportFailed(_)) => (InvocationEndReason::TransportError, EXIT_ERROR),
-        Err(_) => (InvocationEndReason::Error, EXIT_ERROR),
+        Ok(Driven::SessionToolCallExhausted) => (
+            InvocationEndReason::SessionToolCallExhausted,
+            EXIT_ERROR,
+            None,
+        ),
+        Ok(Driven::MaxTurnsExhausted) => (InvocationEndReason::MaxTurns, EXIT_ERROR, None),
+        Ok(Driven::TransportFailed(_)) => (InvocationEndReason::TransportError, EXIT_ERROR, None),
+        Ok(Driven::Interrupted(signal)) => (
+            InvocationEndReason::InterruptedBySignal,
+            EXIT_ERROR,
+            Some(*signal),
+        ),
+        Err(_) => (InvocationEndReason::Error, EXIT_ERROR, None),
     };
 
     let end_ts = now_unix_millis();
@@ -565,7 +583,20 @@ pub fn run(cfg: TellConfig, cont: Continuation) -> io::Result<TellOutcome> {
             entries: counters.to_metrics_entries(duration_ms),
         },
     });
-    let _ = session.append(&SessionRecord::InvocationEnd { ts: end_ts, reason });
+    let _ = session.append(&SessionRecord::InvocationEnd {
+        ts: end_ts,
+        reason,
+        signal: signal.and_then(crate::signal::name).map(str::to_string),
+    });
+
+    if let Ok(Driven::Interrupted(signal)) = &outcome {
+        crate::signal::restore_default();
+        eprintln!(
+            "attini: interrupted by {}",
+            crate::signal::name(*signal).unwrap_or("signal")
+        );
+        crate::signal::reraise(*signal);
+    }
 
     match outcome {
         Ok(Driven::MaxTurnsExhausted) => {
@@ -619,6 +650,11 @@ enum Driven {
     /// approve` can re-issue the request. Carries the human-readable
     /// failure message for the stderr diagnostic.
     TransportFailed(String),
+    /// A SIGINT or SIGTERM arrived during the turn. Recorded as
+    /// [`InvocationEndReason::InterruptedBySignal`] with the signal name,
+    /// after which `run` restores the default disposition and re-raises
+    /// the signal so the shell still sees the process as killed by it.
+    Interrupted(i32),
 }
 
 /// Enforces the three tool-call caps (per-turn, sliding rate window,
@@ -926,6 +962,9 @@ fn drive(
     let mut automation_paused = false;
 
     for _ in 0..cfg.max_turns {
+        if let Some(signal) = crate::signal::pending() {
+            return Ok(Driven::Interrupted(signal));
+        }
         gate.begin_turn();
         let request = ChatRequest::new(cfg.model.clone(), messages.clone())
             .with_tools(tools.clone())
@@ -938,6 +977,11 @@ fn drive(
             };
             match curl::call(&request, &mut sinks) {
                 Ok(r) => r,
+                Err(e) if e.is_interrupted() => {
+                    return Ok(Driven::Interrupted(
+                        e.interrupted_signal().unwrap_or(libc::SIGINT),
+                    ));
+                }
                 Err(e) if e.is_retryable() => {
                     // Transport fault: the turn produced no assistant
                     // output, so the identical request can be re-issued
@@ -1064,6 +1108,13 @@ fn drive(
         let mut suspending = false;
 
         for tc in &call_result.tool_calls {
+            // A signal that arrived between tool calls ends the turn before
+            // the next call runs. Calls already answered stay answered; the
+            // rest are left unanswered and the orphan-repair pass cancels
+            // them on resume.
+            if let Some(signal) = crate::signal::pending() {
+                return Ok(Driven::Interrupted(signal));
+            }
             // Fine-grained tool_calls_by_kind counting is done here
             // (not via classify()) because classify() collapses
             // list/read/search into ToolKind::ReadOnly for dispatch.
@@ -3077,8 +3128,13 @@ fn run_command_sync(
         }
     })?;
     let elapsed = started.elapsed();
+    // A child killed because a signal was pending is `interrupted`, which
+    // tells the model (and a reader of the record) that the command was cut
+    // short rather than exiting with what it produced.
     let termination_reason = if output.timed_out {
         "timeout"
+    } else if output.interrupted {
+        "interrupted"
     } else if output.status.code().is_some() {
         "exited"
     } else {
@@ -4499,6 +4555,19 @@ mod tests {
                     panic!("expected Prompt for {last:?}, got Approve")
                 }
             }
+        }
+    }
+
+    #[test]
+    fn pending_free_approve_after_interrupted_by_signal_explains_the_interruption() {
+        let cont = normalise_pending_free_approve(Some(InvocationEndReason::InterruptedBySignal));
+        let message = resume_prompt_for(Some(InvocationEndReason::InterruptedBySignal));
+        assert_ne!(message, RESUME_PROMPT);
+        assert!(message.contains("interrupted by a signal"));
+        match cont {
+            Continuation::Prompt { text, .. } => assert_eq!(text, message),
+            Continuation::Retry => panic!("expected Prompt, got Retry"),
+            Continuation::Approve => panic!("expected Prompt, got Approve"),
         }
     }
 
