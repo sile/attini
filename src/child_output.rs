@@ -78,6 +78,11 @@ pub struct ChildOutput {
     /// after the caller-supplied timeout elapsed. The retained output
     /// is whatever the child produced up to the kill.
     pub timed_out: bool,
+    /// True when the child (or its process group) was killed because a
+    /// SIGINT/SIGTERM was pending. The retained output is whatever the
+    /// child produced up to the kill, and the caller records the tool
+    /// result before ending the turn as interrupted.
+    pub interrupted: bool,
 }
 
 /// Run `cmd` with piped stdout / stderr, streaming both to the parent
@@ -128,7 +133,7 @@ pub fn run_streamed(cmd: &mut Command, timeout: Option<Duration>) -> io::Result<
         thread::spawn(move || pump(reader, StreamKind::Stderr, color, limiter))
     });
 
-    let (status, timed_out) = wait_with_timeout(&mut child, pid, timeout)?;
+    let (status, timed_out, interrupted) = wait_with_timeout(&mut child, pid, timeout)?;
     let (stdout_bytes, stdout_truncated) = join_pump(stdout_thread)?;
     let (stderr_bytes, stderr_truncated) = join_pump(stderr_thread)?;
     let duration = started.elapsed();
@@ -141,39 +146,57 @@ pub fn run_streamed(cmd: &mut Command, timeout: Option<Duration>) -> io::Result<
         duration,
         truncated: stdout_truncated || stderr_truncated,
         timed_out,
+        interrupted,
     })
 }
 
 /// Wait for `child` to exit, killing its process group if `timeout`
-/// elapses first. Returns the child's exit status and whether the
-/// watchdog killed it. Polls with [`WATCHDOG_POLL_INTERVAL`] so the
-/// same loop owns both the child and the pgid (the pgid equals `pid`
-/// because `run_streamed` started the child with `setpgid(0, 0)`).
+/// elapses first or if a SIGINT/SIGTERM is pending. Returns the child's
+/// exit status and whether the watchdog killed it for a timeout or for a
+/// signal. Polls with [`WATCHDOG_POLL_INTERVAL`] so the same loop owns
+/// both the child and the pgid (the pgid equals `pid` because
+/// `run_streamed` started the child with `setpgid(0, 0)`).
+///
+/// The child is in its own process group, so a terminal SIGINT does not
+/// reach it; the parent notices the pending signal and kills the group
+/// with the same SIGTERM -> grace -> SIGKILL sequence the timeout uses,
+/// keeping the child's output for the tool result.
 fn wait_with_timeout(
     child: &mut std::process::Child,
     pid: u32,
     timeout: Option<Duration>,
-) -> io::Result<(ExitStatus, bool)> {
-    let Some(timeout) = timeout else {
-        return Ok((child.wait()?, false));
-    };
-    let deadline = Instant::now() + timeout;
+) -> io::Result<(ExitStatus, bool, bool)> {
+    wait_with_timeout_checked(child, pid, timeout, || crate::signal::pending().is_some())
+}
+
+/// The core of [`wait_with_timeout`] with the signal check injected so
+/// the interrupted path can be unit-tested without a real signal. Polls
+/// both the child and (when `signal_pending`) the kill path with
+/// [`WATCHDOG_POLL_INTERVAL`].
+fn wait_with_timeout_checked(
+    child: &mut std::process::Child,
+    pid: u32,
+    timeout: Option<Duration>,
+    signal_pending: impl Fn() -> bool,
+) -> io::Result<(ExitStatus, bool, bool)> {
+    let deadline = timeout.map(|timeout| Instant::now() + timeout);
     loop {
         if let Some(status) = child.try_wait()? {
-            return Ok((status, false));
+            return Ok((status, false, false));
         }
-        if Instant::now() >= deadline {
+        let timed_out = deadline.is_some_and(|d| Instant::now() >= d);
+        if timed_out || signal_pending() {
             kill_group(pid, libc::SIGTERM);
             // Give the child a chance to exit cleanly, then force it.
             let force_at = Instant::now() + KILL_GRACE;
             loop {
                 if let Some(status) = child.try_wait()? {
-                    return Ok((status, true));
+                    return Ok((status, timed_out, !timed_out));
                 }
                 if Instant::now() >= force_at {
                     kill_group(pid, libc::SIGKILL);
                     let status = child.wait()?;
-                    return Ok((status, true));
+                    return Ok((status, timed_out, !timed_out));
                 }
                 thread::sleep(WATCHDOG_POLL_INTERVAL);
             }
@@ -484,6 +507,41 @@ mod tests {
         let out = run_streamed(&mut cmd, None).expect("run");
         assert!(!out.timed_out);
         assert!(out.status.success());
+    }
+
+    #[test]
+    fn wait_with_timeout_checked_kills_child_when_signal_is_pending() {
+        // A pending signal is treated like a timeout: the child group is
+        // killed with SIGTERM (then SIGKILL) and the interrupted flag is
+        // returned. The signal check is injected so the test needs no real
+        // signal and does not touch the process-global pending flag.
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("sleep 30");
+        // Put the child in its own process group the way `run_streamed`
+        // does; `wait_with_timeout_checked` sends `killpg` to `pid`.
+        // Without the group, the signal reaches the test process itself.
+        // SAFETY: only calls setpgid(0, 0) in the child after fork.
+        #[expect(
+            unsafe_code,
+            reason = "CommandExt::pre_exec only calls setpgid(0, 0) in the child after fork"
+        )]
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut cmd, || {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().expect("spawn");
+        let pid = child.id();
+        let started = Instant::now();
+        let (status, timed_out, interrupted) =
+            wait_with_timeout_checked(&mut child, pid, None, || true).expect("wait");
+        assert!(interrupted, "pending signal killed the child");
+        assert!(!timed_out);
+        assert!(!status.success());
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

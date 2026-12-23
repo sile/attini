@@ -834,6 +834,12 @@ pub enum SessionRecord {
     InvocationEnd {
         ts: u64,
         reason: InvocationEndReason,
+        /// Name of the signal (`"SIGINT"` or `"SIGTERM"`) that interrupted
+        /// the invocation. Present only when `reason` is
+        /// [`InvocationEndReason::InterruptedBySignal`]; omitted from the
+        /// line otherwise so records for the other reasons stay byte-for-byte
+        /// what they were before signal handling existed.
+        signal: Option<String>,
     },
     User {
         ts: u64,
@@ -921,6 +927,10 @@ pub enum InvocationEndReason {
     /// [`Self::Completed`] so the stop is visible in the session log
     /// rather than looking like an ordinary finished turn.
     ToolsDeclined,
+    /// The invocation was interrupted by SIGINT or SIGTERM. The
+    /// `InvocationEnd` record names the signal in its `signal` field so a
+    /// later reader can tell the turn was cut off rather than finished.
+    InterruptedBySignal,
 }
 
 impl InvocationEndReason {
@@ -933,6 +943,7 @@ impl InvocationEndReason {
             Self::SessionToolCallExhausted => "session_tool_call_exhausted",
             Self::MaxTurns => "max_turns",
             Self::ToolsDeclined => "tools_declined",
+            Self::InterruptedBySignal => "interrupted_by_signal",
         }
     }
 }
@@ -1073,10 +1084,14 @@ impl DisplayJson for SessionRecord {
                 f.member("attini_version", attini_version)?;
                 f.member("model", model)
             }),
-            Self::InvocationEnd { ts, reason } => f.object(|f| {
+            Self::InvocationEnd { ts, reason, signal } => f.object(|f| {
                 f.member("kind", "invocation_end")?;
                 f.member("ts", ts)?;
-                f.member("reason", reason.as_str())
+                f.member("reason", reason.as_str())?;
+                if let Some(signal) = signal {
+                    f.member("signal", signal)?;
+                }
+                Ok(())
             }),
             Self::User { ts, text, images } => f.object(|f| {
                 f.member("kind", "user")?;
@@ -1330,6 +1345,7 @@ fn parse_invocation_end_reason(line: &str) -> Result<Option<InvocationEndReason>
         "session_tool_call_exhausted" => InvocationEndReason::SessionToolCallExhausted,
         "max_turns" => InvocationEndReason::MaxTurns,
         "tools_declined" => InvocationEndReason::ToolsDeclined,
+        "interrupted_by_signal" => InvocationEndReason::InterruptedBySignal,
         other => return Err(format!("unknown invocation_end.reason {other:?}")),
     };
     Ok(Some(parsed))
@@ -1421,9 +1437,11 @@ fn parse_session_record_line(line: &str) -> Result<Option<SessionRecord>, String
                 "session_tool_call_exhausted" => InvocationEndReason::SessionToolCallExhausted,
                 "max_turns" => InvocationEndReason::MaxTurns,
                 "tools_declined" => InvocationEndReason::ToolsDeclined,
+                "interrupted_by_signal" => InvocationEndReason::InterruptedBySignal,
                 other => return Err(format!("unknown invocation_end.reason {other:?}")),
             };
-            Ok(Some(SessionRecord::InvocationEnd { ts, reason }))
+            let signal = read_optional_string(value, "signal")?;
+            Ok(Some(SessionRecord::InvocationEnd { ts, reason, signal }))
         }
         "user" => {
             let ts = read_u64(value, "ts")?;
@@ -1693,6 +1711,24 @@ fn read_string(value: nojson::RawJsonValue<'_, '_>, key: &str) -> Result<String,
         .into_owned())
 }
 
+/// Read an optional string member: `None` when the key is absent, `Some`
+/// when it is present with a string value, `Err` when it is present with
+/// some other JSON type.
+fn read_optional_string(
+    value: nojson::RawJsonValue<'_, '_>,
+    key: &str,
+) -> Result<Option<String>, String> {
+    let member = value.to_member(key).map_err(|e| e.to_string())?;
+    let Some(m) = member.optional() else {
+        return Ok(None);
+    };
+    Ok(Some(
+        m.to_unquoted_string_str()
+            .map_err(|e| e.to_string())?
+            .into_owned(),
+    ))
+}
+
 fn read_tool_calls(value: nojson::RawJsonValue<'_, '_>) -> Result<Vec<ToolCall>, String> {
     let member = value.to_member("tool_calls").map_err(|e| e.to_string())?;
     let Some(v) = member.optional() else {
@@ -1855,6 +1891,10 @@ mod tests {
         assert_eq!(
             InvocationEndReason::ToolsDeclined.as_str(),
             "tools_declined"
+        );
+        assert_eq!(
+            InvocationEndReason::InterruptedBySignal.as_str(),
+            "interrupted_by_signal"
         );
     }
 
@@ -2044,11 +2084,45 @@ mod tests {
         let record = SessionRecord::InvocationEnd {
             ts: 7,
             reason: InvocationEndReason::TransportError,
+            signal: None,
         };
         let line = nojson::Json(&record).to_string();
         assert_eq!(
             parse_invocation_end_reason(&line).expect("parse ok"),
             Some(InvocationEndReason::TransportError)
+        );
+    }
+
+    #[test]
+    fn invocation_end_signal_round_trips_and_omits_when_none() {
+        let with_signal = SessionRecord::InvocationEnd {
+            ts: 7,
+            reason: InvocationEndReason::InterruptedBySignal,
+            signal: Some("SIGINT".to_string()),
+        };
+        let line = nojson::Json(&with_signal).to_string();
+        assert!(line.contains("\"signal\":\"SIGINT\""), "{line}");
+        assert_eq!(
+            parse_invocation_end_reason(&line).expect("parse ok"),
+            Some(InvocationEndReason::InterruptedBySignal)
+        );
+        assert_eq!(
+            parse_session_record_line(&line).expect("parse ok"),
+            Some(with_signal)
+        );
+
+        // An `invocation_end` line without `signal` (all records written
+        // before this field existed) still parses.
+        let without = SessionRecord::InvocationEnd {
+            ts: 7,
+            reason: InvocationEndReason::Completed,
+            signal: None,
+        };
+        let line = nojson::Json(&without).to_string();
+        assert!(!line.contains("signal"), "{line}");
+        assert_eq!(
+            parse_session_record_line(&line).expect("parse ok"),
+            Some(without)
         );
     }
 
