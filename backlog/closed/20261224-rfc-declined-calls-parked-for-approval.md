@@ -157,7 +157,25 @@ settled as follows, and the design above states them as the decision.
 
 ## Outcome
 
-<!-- NOKORI_TODO: the one section written later, when `nokori close` moves
-this file. It stays empty while the RFC is open, this comment and all, and
-the comment is deleted in the same edit that writes the section -- which is
-the close, since `close` refuses a file whose outcome is still empty. -->
+Implemented in commit `9ad59af` (PR #7) on branch
+`declined-calls-parked-for-approval`, merged as `c64775f`.
+
+- The `should_decline_tools` branch in `tell_cli::drive` sets
+  `automation_paused` for the turn and falls through to the ordinary
+  dispatch: each call becomes a `Pending`, `save_pending` writes
+  `pending.json`, and the turn returns `Driven::AwaitingApproval` (exit 10)
+  with the end reason `awaiting_approval`.
+- Removed the retry loop, the `tools_declined` tool result,
+  `MAX_CONSECUTIVE_DECLINES`, `declined_count`, `decline_pending_after`,
+  `tools_declined_result`, and the `[decline]` stderr lines.
+  `InvocationEndReason::ToolsDeclined` stays for parsing old session logs.
+- `render_tools_declined_note` stays, with its wording updated to say the
+  declined calls are handed to the human for approval.
+- `tests/test_declined_calls_parked.rs` covers the flow: a content-less
+  `command` call is parked (exit 10, `pending.json` written, no
+  `tools_declined` result), and `attini approve` runs the parked command and
+  clears `pending.json`.
+
+No deviations from the design above: the three settled questions are as
+written (automation stays off for the turn, the end reason is
+`AwaitingApproval`, and read-only calls are parked too).
