@@ -946,19 +946,16 @@ fn drive(
     // Nudge the model once with a firmer, explicit continuation request;
     // if the retry is empty too, we give up and warn rather than loop.
     let mut resume_retried = false;
-    // Consecutive responses declined for calling a tool with no content
-    // (`tell`-sourced turns only). Capped so a model that keeps answering
-    // with an empty call cannot loop forever.
-    let mut declined_count: usize = 0;
-    // Whether a response may still be declined. Only the first response
-    // of a `tell` turn is declined: once the model has answered with
-    // content (its report) and the calls of that response have run, the
-    // rest of the turn is ordinary work and is no longer declined.
+    // Whether the `tell`-sourced first response still owes content before
+    // its calls may run. Only the first response is declined; once a
+    // response with content has been accepted, the rest of the turn is
+    // ordinary work.
     let mut decline_pending = decline_tools;
-    // Once the model has exhausted [`MAX_CONSECUTIVE_DECLINES`], the turn
-    // stops automating approval: every call of the response and of the
-    // rest of the turn is parked for the human instead of being run on a
-    // rule's say-so. See the decline-cap branch below.
+    // Once a `tell` turn's first response was declined for calling tools
+    // without content, the turn stops automating approval: every call of
+    // that response and of the rest of the turn is parked for the human
+    // instead of being run on a rule's say-so. See the decline branch
+    // below.
     let mut automation_paused = false;
 
     for _ in 0..cfg.max_turns {
@@ -1062,39 +1059,23 @@ fn drive(
         // The first response of a `tell` turn that calls tools without
         // any content is declined: the model has not said what it
         // understood or what it is about to do, and the human has no
-        // chance to notice a misunderstanding before the calls run. Each
-        // call is answered with a synthetic `tool` result, nothing is
-        // executed, and the loop calls the model again to get the report.
-        // Once a response with content has been accepted, the rest of the
-        // turn is ordinary work and is no longer declined. A model that
-        // keeps answering with an empty call is not stopped outright at
-        // [`MAX_CONSECUTIVE_DECLINES`]: the decline is the nudge, not the
-        // decision, so the response's calls are handed to the human with
-        // approval automation turned off for the rest of the turn.
+        // chance to notice a misunderstanding before the calls run. The
+        // decline is a gate, not a decision: nothing is executed, and the
+        // response's calls are parked for the human with approval
+        // automation turned off for the rest of the turn. There is no
+        // retry -- the pending set is what the human answers, and the
+        // loop returns `AwaitingApproval` below like any other parked
+        // call.
         if should_decline_tools(decline_pending, &call_result.content) {
-            if declined_count >= MAX_CONSECUTIVE_DECLINES {
-                eprintln!(
-                    "[decline] model returned no content and tool calls {} times; \
-                     parking its calls for approval (auto-approval off for this turn)",
-                    declined_count
-                );
-                automation_paused = true;
-            } else {
-                declined_count += 1;
-                let content = tools_declined_result();
-                for tc in &call_result.tool_calls {
-                    append_tool(session, &mut messages, &tc.id, content.clone())?;
-                }
-                eprintln!(
-                    "[decline] tool calls declined: the model called tools without any content"
-                );
-                continue;
-            }
+            eprintln!(
+                "[decline] model called tools without any content; \
+                 parking its calls for approval (auto-approval off for this turn)"
+            );
+            automation_paused = true;
         } else {
-            declined_count = 0;
             // A response with content has been accepted: the model gave
             // its report, so later responses of this turn are not declined.
-            decline_pending = decline_pending_after(decline_pending, false);
+            decline_pending = false;
         }
 
         // Batch-approval state: every tool call in this turn that needs
@@ -1388,15 +1369,16 @@ fn render_tool_batching_note() -> String {
 /// Tell the model that a turn which starts with a prompt from the human
 /// must say what it understands and what it will do before calling a
 /// tool. A first response that calls a tool without any content is
-/// answered with a decline (see [`tools_declined_result`]).
+/// declined and its calls are parked for approval instead of running.
 fn render_tools_declined_note() -> String {
     "# Saying what you will do\n\n\
      A turn that starts with a prompt from the human is answered only if you \
      say something first: write what you understand and what you will do in \
      the message content before calling any tool. A response that calls a \
-     tool without any content is answered with a decline and the tool is \
-     not run; reporting in words first is what the human needs to notice a \
-     misunderstanding. One sentence is enough.\n"
+     tool without any content is declined and the tool is not run; its \
+     calls are handed to the human for approval. Reporting in words first is \
+     what the human needs to notice a misunderstanding. One sentence is \
+     enough.\n"
         .to_string()
 }
 
@@ -3326,12 +3308,6 @@ fn load_pending_or_err(session: &Session) -> io::Result<Vec<Pending>> {
         .ok_or_else(|| io::Error::other("no pending.json — nothing to approve"))
 }
 
-/// Maximum number of consecutive responses a `tell` turn may have
-/// declined for calling tools with no content before the loop gives up.
-/// A model that answers every decline with another empty call must not
-/// loop forever.
-pub const MAX_CONSECUTIVE_DECLINES: usize = 3;
-
 /// Turn an auto-approve judgment into `Pending` while auto-approval is
 /// paused for the turn, so an `allow` rule does not run the command behind
 /// the human's back: it joins the pending set like a call that matched no
@@ -3350,26 +3326,6 @@ fn pause_auto_approval(judgment: Judgment, auto_approval_paused: bool) -> Judgme
 /// has been accepted, `decline_tools` is false for the rest of the turn.
 fn should_decline_tools(decline_tools: bool, content: &str) -> bool {
     decline_tools && content.trim().is_empty()
-}
-
-/// Whether the *next* response of the turn may still be declined. A
-/// response that was declined keeps declines open (the report is still
-/// owed); a response that was accepted (content, or declined-not) closes
-/// them for the rest of the turn.
-fn decline_pending_after(decline_pending: bool, declined: bool) -> bool {
-    decline_pending && declined
-}
-
-/// The synthetic `tool` result returned for a tool call declined because
-/// the model called tools without any content on a turn the human started
-/// with a prompt.
-fn tools_declined_result() -> String {
-    tool_error_json(
-        "tools_declined",
-        "the human started this turn with a prompt, not an approval, so the tool was not run. \
-         Report where the work stands, answer the human's question, and say what you would do next; \
-         the human will approve it.",
-    )
 }
 
 fn tool_error_json_from(err: &ToolExecutionError) -> String {
@@ -4668,18 +4624,6 @@ mod tests {
     }
 
     #[test]
-    fn decline_applies_only_to_the_first_response_of_a_tell_turn() {
-        // Declined: the report is still owed, so the next response is
-        // still subject to decline.
-        assert!(decline_pending_after(true, true));
-        // Accepted (a response with content, or a response with no tool
-        // calls): the decline is closed for the rest of the turn.
-        assert!(!decline_pending_after(true, false));
-        assert!(!decline_pending_after(false, true));
-        assert!(!decline_pending_after(false, false));
-    }
-
-    #[test]
     fn prompt_origin_is_tell_for_tell_and_approve_for_normalised_approve() {
         let tell = Continuation::Prompt {
             text: "hello".to_string(),
@@ -4719,13 +4663,6 @@ mod tests {
         let note = render_tools_declined_note();
         assert!(note.contains("content"));
         assert!(note.contains("decline"));
-    }
-
-    #[test]
-    fn tools_declined_result_is_a_tools_declined_error() {
-        let content = tools_declined_result();
-        assert!(content.contains("\"tools_declined\""));
-        assert!(content.contains("prompt"));
     }
 
     // -------------------------------------------------------------
