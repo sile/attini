@@ -1,6 +1,6 @@
 [package]
 name = "attini"
-version = "0.0.5"
+version = "0.0.6"
 description = "CLI coding agent that aims to be as autonomous as it can be, without ever leaving your control"
 repository = "https://github.com/sile/attini"
 readme = "README.md"
