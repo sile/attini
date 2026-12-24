@@ -138,23 +138,22 @@ keeps the human in the loop.
 
 ## Open questions
 
-Should a declined call be parked with automation off for the *rest of the
-turn* after the human approves, as the cap does today? The design says yes
-(`automation_paused` stays set for the turn): the model has just called a
-tool without saying what it understood, so the next calls are shown rather
-than auto-approved until the turn ends.
+None. The three questions that were open while the RFC was written are
+settled as follows, and the design above states them as the decision.
 
-Should the pending set be a `ToolsDeclined` end reason instead of
-`AwaitingApproval`? `AwaitingApproval` is what `attini approve` already
-reads to pick its continuation, and `ToolsDeclined` is a historical reason
-kept only for parsing; using it would make `attini status` and
-`resume_prompt_for` handle a second "waiting for approval" value. The
-design keeps `AwaitingApproval`.
-
-Should a declined call that is a read-only tool (`search`, `list`, `read`)
-be parked, or run because it changes nothing? The design parks every call:
-the decline is about whether the model said anything, not about the kind of
-tool.
+- **Automation off for the rest of the turn after an approval?** Yes.
+  `automation_paused` stays set for the turn: the model has just called a
+  tool without saying what it understood, so the next calls are shown
+  rather than auto-approved until the turn ends.
+- **A `ToolsDeclined` end reason instead of `AwaitingApproval`?** No.
+  `AwaitingApproval` is what `attini approve` already reads to pick its
+  continuation, and `ToolsDeclined` is a historical reason kept only for
+  parsing; using it would make `attini status` and `resume_prompt_for`
+  handle a second "waiting for approval" value. The pending set ends as
+  `AwaitingApproval`.
+- **Declined read-only calls (`search`, `list`, `read`) parked, or run?**
+  Parked. The decline is about whether the model said anything, not about
+  the kind of tool, so every call of the declined response is parked.
 
 ## Outcome
 
