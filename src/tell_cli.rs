@@ -3988,8 +3988,13 @@ mod tests {
 
     impl TempDir {
         fn new(tag: &str) -> Self {
+            // The tests run in parallel, so two `TempDir`s made in the same
+            // millisecond by the same process must not share a name: one's
+            // `Drop` would remove the other's files.
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let dir = std::env::temp_dir().join(format!(
-                "attini-tell-image-{tag}-{}-{}",
+                "attini-tell-image-{tag}-{}-{}-{seq}",
                 std::process::id(),
                 now_unix_millis()
             ));
