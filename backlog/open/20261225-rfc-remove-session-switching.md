@@ -15,7 +15,9 @@ wants a separate history points the working directory at another `.attini/`
 or copies `.attini/` aside with ordinary shell tools.
 
 This is a change of on-disk layout, not only of the CLI: the `/main/` segment
-disappears, so there is no directory left to name a session.
+disappears, so there is no directory left to name a session. With one
+permission file left, `--grant` stops taking a scope value and becomes a
+plain flag.
 
 ## Motivation
 
@@ -47,7 +49,9 @@ The two permission tiers collide once the session tier is gone (see the open
 question below): the workspace file and the session file were both named
 `permissions.jsonl`, separated only by the `<NAME>` directory. That
 collision is a reason to decide the permission-tier question now, not a
-reason to keep the directory.
+reason to keep the directory. With one file, the `--grant VALUE` scope value
+(`oneshot|session|workspace`) has nothing left to choose between, so the
+flag can lose its argument.
 
 If a second history is ever wanted, it is a directory to make -- `mkdir`
 another working directory with its own `.attini/`, or `cp -r .attini
@@ -78,16 +82,44 @@ kept for symmetry.
   session-tier file is `.attini/permissions.jsonl`. The workspace tier is
   also `.attini/permissions.jsonl`, so with the tier removed the two are the
   same file. This RFC settles that as: keep the one file
-  `.attini/permissions.jsonl` and drop the session tier -- `GrantScope`
-  loses `Session`, `--grant session` is removed, `LoadedRules.session` is
-  removed, and `load()` reads the single file once. A rule that was in
-  `.attini/main/permissions.jsonl` is a file the human can move into
-  `.attini/permissions.jsonl`; the two tiers had the same JSONL format and
-  the same evaluation, last-match-wins, so concatenation is the migration.
+  `.attini/permissions.jsonl` and drop the session tier --
+  `LoadedRules.session` is removed, `load()` reads the single file once, and
+  `GrantScope` is reduced to the one target (see the next section). A rule
+  that was in `.attini/main/permissions.jsonl` is a file the human can move
+  into `.attini/permissions.jsonl`; the two tiers had the same JSONL format
+  and the same evaluation, last-match-wins, so concatenation is the
+  migration.
 - `ToolExecutor::new(..., session_name)` drops the name; its scratchpad
   rule is `.attini/scratchpad/`.
 - `TellConfig.session_name` is removed; `render_tell_status_line` drops the
   `session=main` token (see the open question below).
+
+### `--grant` becomes a flag with no argument
+
+Today: `attini approve --grant oneshot|session|workspace` -- `oneshot` allows
+the single pending call for this run, `session` appends to
+`.attini/<NAME>/permissions.jsonl`, `workspace` appends to
+`.attini/permissions.jsonl`. With one file, "session" and "workspace" are the
+same file, so the value no longer selects anything:
+
+- `--grant` (a boolean flag, no value) is "approve this call and append its
+  rule to `.attini/permissions.jsonl`" -- the old `workspace` behaviour.
+  "This run only" stays the default when `--grant` is absent (the old
+  `oneshot`), so there is still a choice between approving once and
+  approving and remembering.
+- The `--grant VALUE` value is removed from `approve`: passing a value
+  (`--grant workspace`, `--grant session`) is a usage error as any other
+  unexpected argument. `GrantRequest`/`GrantScope` collapse to a boolean
+  (`remember: bool`) or a single `GrantScope::File`.
+- The flag name may be renamed later: `--grant` reads as "grant the
+  permission" and does not say the rule is remembered. A rename (to
+  `--remember`, `--remember-rule`, `--allow` or similar) is cheap once the
+  value is gone and the behaviour is one target, so the flag name is in the
+  open questions below; the behaviour does not depend on it.
+- Help text, the README's `approve` usage lines, the `--grant
+  oneshot|session|workspace` descriptions (in `main.rs` and
+  `docs/design/permissions-file.md`), and the `session` row of the grant
+  table in the README all lose the value.
 
 ### No flag, no environment variable
 
@@ -108,15 +140,16 @@ environment-table row, and its `attini last -s main` examples become
   quoted directory is now a `.attini/` (or a copy of one), and its own name
   is irrelevant.
 - `attini_version` and every record kind stay as they are.
-- `--grant workspace` keeps its meaning: append to `.attini/permissions.jsonl`.
-  The JSONL schema is unchanged; only the number of layers goes from two to
+- The JSONL permissions schema is unchanged and the one file is still
+  `.attini/permissions.jsonl`; only the number of layers goes from two to
   one.
 
 ### What this looks like from the outside
 
 ```sh
 attini tell "fix the test"        # .attini/
-attini approve                     # the one pending set
+attini approve                     # the one pending set, this run only
+attini approve --grant             # ... and remember the rule in .attini/permissions.jsonl
 attini status                      # lock, summary, pending, metrics
 attini last                        # the last reply, read-only
 cat .attini/conversation.jsonl     # the raw record log
@@ -152,6 +185,12 @@ the word `session` still in the source, the prompts, and the docs. Removing
 the tier gives the shorter path `.attini/conversation.jsonl` and leaves no
 name that looks like it can vary.
 
+**Keep `--grant VALUE` and make `session` mean the same file as `workspace`.**
+Two values that append to the same file is a choice with no difference
+behind it; keeping the value forces the reader to learn that `session` and
+`workspace` are synonyms before removing the word from their head. A flag
+with no argument says the one thing it does.
+
 **Make the directory an environment variable (`ATTINI_DIR=/path`).**
 A second knob, this time for the path rather than the name, and one that
 reintroduces the need to validate a value. A directory can simply be
@@ -169,14 +208,15 @@ to get to.
   `model=deepseek-flash session=main ctx=...`; with no session tier at all
   the token has nothing left to name. The expected answer is to drop the
   `session=` token in this change; a script reading `ctx=` is unaffected.
-- **What happens to the two permission tiers now that the session file is
-  `.attini/permissions.jsonl`?** The workspace tier was also
-  `.attini/permissions.jsonl`; with no session directory the session tier
-  and the workspace tier would be the same file. The expected answer is to
-  drop the session tier and keep the one file, as described in the design:
-  `--grant workspace` stays, `--grant session` is removed, and the
-  `workspace ++ session` last-match-wins order collapses to the file's own
-  order.
+- **Should the `--grant` flag be renamed now that it takes no value?**
+  The expected answer is to keep the name for now and decide on a rename in
+  a separate change; `--grant` still says what the flag does, and the open
+  question is only the word. If it is renamed, it is one flag in
+  `approve` and the README, and the behaviour is unchanged.
+- **Does the `--grant` flag stay on `approve` only?** The expected answer is
+  yes: `tell` and `approve` both resume a stopped session, but the remember
+  choice has always been an `approve` flag (the approval dialog decides it
+  interactively), so it stays where it is.
 - **Do `attini last` and `attini status` still accept a directory path so a
   copied `.attini/` can be inspected?** The expected answer is no: a copy
   is inspected with `attini last` from its own working directory, or with
