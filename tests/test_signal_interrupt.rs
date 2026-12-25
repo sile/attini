@@ -136,7 +136,7 @@ fn sigint_during_model_call_records_interrupted_by_signal_and_dies_by_signal() {
         .spawn()
         .expect("spawn attini");
 
-    let conversation = dir.0.join(".attini/main/conversation.jsonl");
+    let conversation = dir.0.join(".attini/conversation.jsonl");
     assert!(
         wait_for_file(&conversation, Duration::from_secs(10)).is_some(),
         "invocation_start was not written"
@@ -233,7 +233,7 @@ fn sigint_during_tool_child_kills_child_records_result_and_ends_interrupted() {
     let dir = TempDir::new("sigint-tool");
     let (base_url, server) = spawn_command_call_server("echo child-started; sleep 30");
     // Pre-approve the command so the tool runs without waiting for a human.
-    let perms_dir = dir.0.join(".attini/main");
+    let perms_dir = dir.0.join(".attini");
     std::fs::create_dir_all(&perms_dir).expect("perms dir");
     std::fs::write(
         perms_dir.join("permissions.jsonl"),
@@ -258,8 +258,8 @@ fn sigint_during_tool_child_kills_child_records_result_and_ends_interrupted() {
     // `sh -c` tool child is running (and sleeping).
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let text = std::fs::read_to_string(dir.0.join(".attini/main/conversation.jsonl"))
-            .unwrap_or_default();
+        let text =
+            std::fs::read_to_string(dir.0.join(".attini/conversation.jsonl")).unwrap_or_default();
         if text.contains("child-started") {
             break;
         }
@@ -279,7 +279,7 @@ fn sigint_during_tool_child_kills_child_records_result_and_ends_interrupted() {
         Some(libc::SIGINT),
         "process must die from SIGINT, got {status:?}"
     );
-    let text = std::fs::read_to_string(dir.0.join(".attini/main/conversation.jsonl"))
+    let text = std::fs::read_to_string(dir.0.join(".attini/conversation.jsonl"))
         .expect("read conversation");
     let last = text.lines().last().expect("last line");
     assert!(

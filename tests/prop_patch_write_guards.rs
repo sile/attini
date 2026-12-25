@@ -52,7 +52,7 @@ impl Workspace {
         run_git(&root, &["add", "-A"]);
         // Prepare the current session's scratchpad (mirrors
         // Session::open's mkdir).
-        fs::create_dir_all(root.join(".attini/test/scratchpad")).expect("mkdir scratchpad");
+        fs::create_dir_all(root.join(".attini/scratchpad")).expect("mkdir scratchpad");
         Self { root }
     }
 
@@ -61,7 +61,7 @@ impl Workspace {
     }
 
     fn executor(&self) -> ToolExecutor {
-        ToolExecutor::new(&self.root, Vec::new(), "test".to_string()).expect("executor")
+        ToolExecutor::new(&self.root, Vec::new()).expect("executor")
     }
 }
 
@@ -81,12 +81,10 @@ fn sample_layer1_variant(ctx: &mut noprop::TestCaseContext) -> (String, String, 
     let bases: &[(&str, &str)] = &[
         (".git/HEAD", "git-head"),
         (".git/hooks/pre-commit", "git-hook"),
-        (".attini/test/LOCK", "current-session-lock"),
-        (".attini/test/conversation.jsonl", "current-session-conv"),
-        (".attini/test/pending.json", "current-session-pending"),
-        (".attini/test/permissions.jsonl", "current-session-perms"),
-        (".attini/other/LOCK", "other-session-lock"),
-        (".attini/permissions.jsonl", "workspace-perms"),
+        (".attini/LOCK", "lock"),
+        (".attini/conversation.jsonl", "conversation"),
+        (".attini/pending.json", "pending"),
+        (".attini/permissions.jsonl", "permissions"),
     ];
     let (base, kind) = noprop::sample_choice(ctx, bases);
     let variant = mangle_syntactic(ctx, base);
@@ -129,18 +127,15 @@ fn sample_scratchpad_variant(ctx: &mut noprop::TestCaseContext) -> (String, bool
         ],
     );
     match choice {
-        "inside-flat" => (".attini/test/scratchpad/plan.md".to_string(), true),
-        "inside-deep" => (
-            ".attini/test/scratchpad/plans/2026/aug/01.md".to_string(),
-            true,
-        ),
-        "inside-via-dot" => (".attini/test/scratchpad/./notes.md".to_string(), true),
-        "escape-parent" => (".attini/test/scratchpad/../outside.md".to_string(), false),
+        "inside-flat" => (".attini/scratchpad/plan.md".to_string(), true),
+        "inside-deep" => (".attini/scratchpad/plans/2026/aug/01.md".to_string(), true),
+        "inside-via-dot" => (".attini/scratchpad/./notes.md".to_string(), true),
+        "escape-parent" => (".attini/scratchpad/../outside.md".to_string(), false),
         "escape-triple-parent" => (
-            ".attini/test/scratchpad/../../../malicious/foo.md".to_string(),
+            ".attini/scratchpad/../../../malicious/foo.md".to_string(),
             false,
         ),
-        _ => (".attini/test/scratchpad/plan.md".to_string(), true),
+        _ => (".attini/scratchpad/plan.md".to_string(), true),
     }
 }
 
@@ -191,15 +186,11 @@ fn prop_layer1_syntactic_variants_all_reject() -> noprop::RunResult {
         // here — doing so corrupts the repo and produces a spurious
         // "not a git repository" proxy state.
         fs::create_dir_all(ws.root().join(".git/hooks")).expect("git dir");
-        fs::create_dir_all(ws.root().join(".attini/test")).expect("session dir");
-        fs::create_dir_all(ws.root().join(".attini/other")).expect("other session dir");
         for f in [
             ".git/hooks/pre-commit",
-            ".attini/test/LOCK",
-            ".attini/test/conversation.jsonl",
-            ".attini/test/pending.json",
-            ".attini/test/permissions.jsonl",
-            ".attini/other/LOCK",
+            ".attini/LOCK",
+            ".attini/conversation.jsonl",
+            ".attini/pending.json",
             ".attini/permissions.jsonl",
         ] {
             fs::write(ws.root().join(f), b"seed\n").expect("write layer1 target");
@@ -276,7 +267,7 @@ fn prop_layer2_syntactic_bypass_has_no_side_effect() -> noprop::RunResult {
 }
 
 /// Collect every directory under `root` other than `.git` and
-/// `.attini/test/scratchpad` (and their descendants). Used by
+/// `.attini/scratchpad` (and their descendants). Used by
 /// property 1b to catch stray `create_dir_all` side effects from
 /// scratchpad-bypass paths.
 fn collect_dirs_outside_scratchpad(root: &Path) -> Vec<PathBuf> {
@@ -301,7 +292,7 @@ fn walk_dirs(base: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
             continue;
         }
         let rel = path.strip_prefix(base).unwrap_or(&path).to_path_buf();
-        if rel.starts_with(".attini/test/scratchpad") {
+        if rel.starts_with(".attini/scratchpad") {
             continue;
         }
         out.push(rel);

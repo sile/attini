@@ -10,9 +10,6 @@ const EXIT_USAGE: u8 = 2;
 const EXIT_RUNTIME: u8 = 1;
 const DEFAULT_MODEL: &str = "deepseek-flash";
 
-/// Environment variable that supplies a default session name when
-/// `-s/--session` (or a positional `<SESSION>`) is omitted.
-const SESSION_ENV: &str = "ATTINI_SESSION_NAME";
 /// Environment variable that supplies a default model name when
 /// `--model` is omitted.
 const MODEL_ENV: &str = "ATTINI_MODEL_NAME";
@@ -289,14 +286,6 @@ fn try_run_tell(args: &mut noargs::RawArgs) -> Result<CommandOutcome, RunError> 
         .env(MODEL_ENV)
         .take(args)
         .then(|o| o.value().parse())?;
-    let session_name: String = noargs::opt("session")
-        .short('s')
-        .ty("NAME")
-        .doc("Session name; directory is .attini/<NAME>/")
-        .default("main")
-        .env(SESSION_ENV)
-        .take(args)
-        .then(|o| o.value().parse())?;
     let turn_tool_call_limit: usize = noargs::opt("turn-tool-call-limit")
         .ty("N")
         .doc(
@@ -408,13 +397,13 @@ fn try_run_tell(args: &mut noargs::RawArgs) -> Result<CommandOutcome, RunError> 
     // `--quote` is repeatable, collected in the shape `--image` uses: the
     // order is the order the flags were written, and the order the replies
     // reach the prompt. The value is a session directory path -- the
-    // `.attini/<NAME>` directory itself, not a session name -- so a session
+    // `.attini` directory itself -- so a session
     // in another working directory can be quoted by its path.
     let mut quotes: Vec<String> = Vec::new();
     let quote_opt = noargs::opt("quote").short('q').ty("PATH").doc(
         "Append another session's last reply (what `attini last` prints) to this turn's \
          prompt as a `--- <PATH> last reply ---` block. PATH is a session directory \
-         (`.attini/<NAME>`), not a session name. Repeatable; blocks appear in flag order, \
+         (`.attini`). Repeatable; blocks appear in flag order, \
          before any `--stdin` block. Errors if PATH is not a session directory, has no \
          reply yet, is waiting for approval, or has a reply over 1 MiB. Read-only: no \
          LOCK is taken on the quoted session.",
@@ -472,7 +461,6 @@ fn try_run_tell(args: &mut noargs::RawArgs) -> Result<CommandOutcome, RunError> 
     let workspace_root = std::env::current_dir()
         .map_err(|e| RunError::Runtime(format!("failed to read current dir: {e}")))?;
     let cfg = TellConfig {
-        session_name,
         model,
         max_tokens,
         workspace_root,
@@ -482,7 +470,7 @@ fn try_run_tell(args: &mut noargs::RawArgs) -> Result<CommandOutcome, RunError> 
         session_tool_call_max,
         authorization,
         temperature,
-        grant_request: tell_cli::GrantRequest::None,
+        remember_grant: false,
         command_timeout_seconds,
         compaction_trigger_kb,
         follow_session_model: false,
@@ -523,42 +511,18 @@ fn try_run_approve(args: &mut noargs::RawArgs) -> Result<CommandOutcome, RunErro
     {
         return Ok(CommandOutcome::NotHandled);
     }
-    let session_name: String = noargs::opt("session")
-        .short('s')
-        .ty("NAME")
-        .doc("Session name; directory is .attini/<NAME>/")
-        .default("main")
-        .env(SESSION_ENV)
-        .take(args)
-        .then(|o| o.value().parse())?;
     // `approve` follows the session's own model (its plan and summariser
     // calls must match the model the conversation has been using), so
     // there is deliberately no `--model` option here.
-    // --grant <SCOPE>: fold a persistent auto-approve rule into the
+    // --grant: fold a persistent auto-approve rule into the
     // approval, so the rule is written without editing permissions.jsonl.
-    let grant: tell_cli::GrantRequest = match noargs::opt("grant")
-        .ty("SCOPE")
+    let remember_grant = noargs::flag("grant")
         .doc(
-            "Also persist an auto-approve rule for the approved command: \
-             `oneshot` (approve only, persist nothing — the default), \
-             `session` (append the args-prefix to the session permissions.jsonl), or \
-             `workspace` (append to the workspace-wide permissions.jsonl).",
+            "Also persist an auto-approve rule for the approved call in \
+             .attini/permissions.jsonl. Without it the call is approved for this run only.",
         )
         .take(args)
-        .present_and_then(|o| o.value().parse::<String>())?
-    {
-        Some(s) => match s.as_str() {
-            "oneshot" => tell_cli::GrantRequest::Oneshot,
-            "session" => tell_cli::GrantRequest::Session,
-            "workspace" => tell_cli::GrantRequest::Workspace,
-            other => {
-                return Err(RunError::Runtime(format!(
-                    "--grant must be 'oneshot', 'session', or 'workspace', got '{other}'"
-                )));
-            }
-        },
-        None => tell_cli::GrantRequest::None,
-    };
+        .is_present();
     let command_timeout_seconds: Option<u64> = noargs::opt("command-timeout")
         .ty("N")
         .doc(
@@ -593,7 +557,6 @@ fn try_run_approve(args: &mut noargs::RawArgs) -> Result<CommandOutcome, RunErro
     let workspace_root = std::env::current_dir()
         .map_err(|e| RunError::Runtime(format!("failed to read current dir: {e}")))?;
     let cfg = TellConfig {
-        session_name,
         model: DEFAULT_MODEL.to_string(),
         max_tokens: None,
         workspace_root,
@@ -605,7 +568,7 @@ fn try_run_approve(args: &mut noargs::RawArgs) -> Result<CommandOutcome, RunErro
         session_tool_call_max: parse_session_tool_call_max(DEFAULT_SESSION_TOOL_CALL_MAX_STR)?,
         authorization: attini::sansio::permissions::Authorization::PerTool,
         temperature: None,
-        grant_request: grant,
+        remember_grant,
         command_timeout_seconds,
         compaction_trigger_kb: None,
         follow_session_model: true,
@@ -675,19 +638,11 @@ fn try_run_last(args: &mut noargs::RawArgs) -> Result<CommandOutcome, RunError> 
     {
         return Ok(CommandOutcome::NotHandled);
     }
-    let name: String = noargs::opt("session")
-        .short('s')
-        .ty("NAME")
-        .doc("Session name; directory is .attini/<NAME>/")
-        .default("main")
-        .env(SESSION_ENV)
-        .take(args)
-        .then(|o| o.value().parse())?;
     if args.metadata().help_mode {
         return Ok(CommandOutcome::Help);
     }
     check_unconsumed_args(args)?;
-    session_cmd::run_last(&name).map_err(|e| RunError::Runtime(e.to_string()))?;
+    session_cmd::run_last().map_err(|e| RunError::Runtime(e.to_string()))?;
     Ok(CommandOutcome::Done)
 }
 
@@ -699,14 +654,6 @@ fn try_run_status(args: &mut noargs::RawArgs) -> Result<CommandOutcome, RunError
     {
         return Ok(CommandOutcome::NotHandled);
     }
-    let name: String = noargs::opt("session")
-        .short('s')
-        .ty("NAME")
-        .doc("Session name; directory is .attini/<NAME>/")
-        .default("main")
-        .env(SESSION_ENV)
-        .take(args)
-        .then(|o| o.value().parse())?;
     let json = noargs::flag("json")
         .doc("Emit the whole overview as a JSON object")
         .take(args)
@@ -714,7 +661,7 @@ fn try_run_status(args: &mut noargs::RawArgs) -> Result<CommandOutcome, RunError
     if args.metadata().help_mode {
         return Ok(CommandOutcome::Help);
     }
-    session_cmd::run_status(&name, json).map_err(|e| RunError::Runtime(e.to_string()))?;
+    session_cmd::run_status(json).map_err(|e| RunError::Runtime(e.to_string()))?;
     Ok(CommandOutcome::Done)
 }
 
@@ -851,21 +798,21 @@ mod tests {
 
     #[test]
     fn append_quote_aux_wraps_content_with_path() {
-        let out = append_quote_aux("continue".to_string(), "../other/.attini/main", "done");
+        let out = append_quote_aux("continue".to_string(), "../other/.attini", "done");
         assert_eq!(
             out,
-            "continue\n\n--- ../other/.attini/main last reply ---\ndone\n--- end ../other/.attini/main last reply ---"
+            "continue\n\n--- ../other/.attini last reply ---\ndone\n--- end ../other/.attini last reply ---"
         );
     }
 
     #[test]
     fn quote_blocks_precede_the_stdin_block() {
-        let p = append_quote_aux("go".to_string(), "a/.attini/main", "r1");
-        let p = append_quote_aux(p, "b/.attini/main", "r2");
+        let p = append_quote_aux("go".to_string(), "a/.attini", "r1");
+        let p = append_quote_aux(p, "b/.attini", "r2");
         let p = append_stdin_aux(p, "pasted");
         assert_eq!(
             p,
-            "go\n\n--- a/.attini/main last reply ---\nr1\n--- end a/.attini/main last reply ---\n\n--- b/.attini/main last reply ---\nr2\n--- end b/.attini/main last reply ---\n\n--- stdin ---\npasted\n--- end stdin ---"
+            "go\n\n--- a/.attini last reply ---\nr1\n--- end a/.attini last reply ---\n\n--- b/.attini last reply ---\nr2\n--- end b/.attini last reply ---\n\n--- stdin ---\npasted\n--- end stdin ---"
         );
     }
 

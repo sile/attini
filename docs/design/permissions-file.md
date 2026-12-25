@@ -37,7 +37,6 @@ expressed by **which file it lives in**:
 | Layer | File |
 |---|---|
 | workspace | `.attini/permissions.jsonl` |
-| session | `.attini/<NAME>/permissions.jsonl` |
 
 ## Rule shape
 
@@ -119,7 +118,7 @@ denial is a normal operation.
 
 ### One-shot approval
 
-`attini approve --grant oneshot` approves the pending call (which runs
+`attini approve` approves the pending call (which runs
 immediately) and persists nothing. That is enough while approval and
 execution stay in the same invocation, so there is no separate in-memory
 layer in the evaluation chain. A third "oneshot prefix set" layer would only

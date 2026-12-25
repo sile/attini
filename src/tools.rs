@@ -37,9 +37,6 @@ pub struct ToolExecutor {
     /// tool ignores this field entirely (write access to these paths
     /// is out of scope).
     extra_read_roots: Vec<PathBuf>,
-    /// Session name (`.attini/{name}/`). Used by the patch tool's
-    /// Layer 2 rule to identify this session's scratchpad directory.
-    session_name: String,
     /// Git repository state captured at startup for the patch tool's
     /// Layer 3 (tracked files) and Layer 4 (not-in-repo) checks.
     git_state: GitState,
@@ -70,7 +67,7 @@ impl ToolExecutor {
     /// compare against a stable prefix; `extra_read_roots` are
     /// expected to already be canonicalised by the caller (paths
     /// that fail to canonicalise should be warned + skipped upstream).
-    /// `session_name` names the session directory whose scratchpad is
+    /// The scratchpad under `.attini/scratchpad/` is
     /// exempted from the `IgnoredParent` hard-reject in Layer 2 (it is
     /// still approval-gated like any other non-tracked write).
     ///
@@ -81,17 +78,12 @@ impl ToolExecutor {
     /// tracked-file lookup during patch. When it is not, Layer 4
     /// takes over: every write requires approval, and a warning is
     /// emitted on stderr once at startup.
-    pub fn new(
-        root: impl AsRef<Path>,
-        extra_read_roots: Vec<PathBuf>,
-        session_name: String,
-    ) -> io::Result<Self> {
+    pub fn new(root: impl AsRef<Path>, extra_read_roots: Vec<PathBuf>) -> io::Result<Self> {
         let root = root.as_ref().canonicalize()?;
         let git_state = probe_git_state(&root);
         Ok(Self {
             root,
             extra_read_roots,
-            session_name,
             git_state,
             write_rules: Vec::new(),
         })
@@ -560,9 +552,7 @@ impl ToolExecutor {
     /// `resolve_add_target` before the parent is canonicalised, so a
     /// missing scratchpad parent does not fail resolution.
     fn maybe_pre_create_scratchpad_parent(&self, rel_path: &Path) -> Result<(), PatchError> {
-        let sp_rel = Path::new(".attini")
-            .join(&self.session_name)
-            .join("scratchpad");
+        let sp_rel = Path::new(".attini").join("scratchpad");
         let joined = Path::new(".").join(rel_path);
         let Some(normalised) = syntactic_normalize(&joined) else {
             return Ok(());
@@ -831,18 +821,12 @@ fn layer1_reject_reason(rel: &Path) -> Option<&'static str> {
     match seg(0)? {
         ".git" => Some("git metadata"),
         ".attini" => {
-            let name1 = seg(1)?;
             if comps.len() == 2 {
-                match name1 {
-                    "permissions.jsonl" => Some("workspace permissions"),
-                    _ => None,
-                }
-            } else if comps.len() == 3 {
-                match seg(2)? {
+                match seg(1)? {
+                    "permissions.jsonl" => Some("permissions"),
                     "LOCK" => Some("session runtime state"),
                     "conversation.jsonl" => Some("session runtime state"),
                     "pending.json" => Some("session runtime state"),
-                    "permissions.jsonl" => Some("session permissions"),
                     _ => None,
                 }
             } else {
@@ -886,8 +870,8 @@ fn syntactic_normalize(path: &Path) -> Option<PathBuf> {
 
 /// Absolute canonical prefix of this session's scratchpad. Callers
 /// use this to check whether a target path is Layer-2 eligible.
-fn scratchpad_root(root: &Path, session_name: &str) -> PathBuf {
-    root.join(".attini").join(session_name).join("scratchpad")
+fn scratchpad_root(root: &Path) -> PathBuf {
+    root.join(".attini").join("scratchpad")
 }
 
 impl ToolExecutor {
@@ -950,7 +934,7 @@ impl ToolExecutor {
         // The `IgnoredParent` hard-reject in Layer 3 does not apply
         // here: `.attini` is gitignored, yet scratchpad files must
         // remain creatable (with approval).
-        let in_scratchpad = scratchpad_root(&self.root, &self.session_name)
+        let in_scratchpad = scratchpad_root(&self.root)
             .canonicalize()
             .is_ok_and(|sp_canon| canon.starts_with(&sp_canon));
         match evaluate_write(&layers, &rel, &Authorization::PerTool) {

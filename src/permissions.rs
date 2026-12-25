@@ -1,6 +1,5 @@
 //! Filesystem-facing side of the permission system: load rules from
-//! `.attini/{NAME}/permissions.jsonl` (session-local) and
-//! `.attini/permissions.jsonl` (workspace-wide), and implement the
+//! `.attini/permissions.jsonl`, and implement the
 //! rule append used by `attini approve --grant`.
 //!
 //! The on-disk format is **JSONL**: one JSON object per line, one rule
@@ -18,46 +17,37 @@ use std::path::{Path, PathBuf};
 use nojson::{DisplayJson, JsonFormatter, RawJson, RawJsonValue};
 
 use crate::sansio::permissions::{PermissionKind, Rule};
-use crate::session::{SessionPaths, session_paths, session_root};
+use crate::session::session_root;
 
 pub const PERMISSIONS_FILENAME: &str = "permissions.jsonl";
 
 pub struct LoadedRules {
-    /// Rules from the workspace-wide file, in file order.
-    pub workspace: Vec<Rule>,
-    /// Rules from the session-local file, in file order.
-    pub session: Vec<Rule>,
-    /// Union of `read` rules from both tiers, deduplicated and sorted.
+    /// Rules in file order.
+    pub rules: Vec<Rule>,
+    /// `read` rules, deduplicated and sorted.
     /// Callers typically pass the resolved paths to `ToolExecutor::new`
     /// after canonicalising each entry.
     pub extra_read_paths: Vec<String>,
 }
 
-pub fn workspace_permissions_path() -> PathBuf {
+pub fn permissions_path() -> PathBuf {
     session_root().join(PERMISSIONS_FILENAME)
 }
 
-pub fn session_permissions_path(paths: &SessionPaths) -> PathBuf {
-    paths.dir.join(PERMISSIONS_FILENAME)
-}
-
-/// Load session-local + workspace-wide permissions. Missing files ->
+/// Load `.attini/permissions.jsonl`. Missing file ->
 /// empty. A whole-file read failure is reported and treated as empty.
 /// An individual malformed line is reported and skipped; the rest of
 /// the file still loads.
-pub fn load(session_name: &str) -> io::Result<LoadedRules> {
-    let paths = session_paths(session_name)?;
-    let workspace = load_rules_from_path(&workspace_permissions_path(), "workspace");
-    let session = load_rules_from_path(&session_permissions_path(&paths), "session");
+pub fn load() -> io::Result<LoadedRules> {
+    let rules = load_rules_from_path(&permissions_path(), "permissions");
     let mut merged: BTreeSet<String> = BTreeSet::new();
-    for rule in workspace.iter().chain(session.iter()) {
+    for rule in &rules {
         if rule.kind == PermissionKind::Read && rule.allow {
             merged.insert(rule.path.clone());
         }
     }
     Ok(LoadedRules {
-        workspace,
-        session,
+        rules,
         extra_read_paths: merged.into_iter().collect(),
     })
 }
@@ -248,7 +238,6 @@ pub enum GrantOutcome {
 #[derive(Debug)]
 pub enum GrantError {
     ArgsEmpty,
-    SessionMissing(PathBuf),
     ReadError(PathBuf, io::Error),
     ExistingDenyConflict(PathBuf, Vec<String>),
     ExistingWriteDenyConflict(PathBuf, String),
@@ -265,7 +254,6 @@ impl std::fmt::Display for GrantError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::ArgsEmpty => write!(f, "args_prefix is empty or contains an empty element"),
-            Self::SessionMissing(p) => write!(f, "session directory not found: {}", p.display()),
             Self::ReadError(p, e) => write!(f, "cannot read {}: {e}", p.display()),
             Self::ExistingDenyConflict(p, args_prefix) => write!(
                 f,
@@ -282,36 +270,20 @@ impl std::fmt::Display for GrantError {
     }
 }
 
-pub enum GrantScope<'a> {
-    Session(&'a str),
-    Workspace,
-}
-
-fn resolve_target(scope: GrantScope<'_>) -> Result<PathBuf, GrantError> {
-    match scope {
-        GrantScope::Session(name) => {
-            let paths = session_paths(name).map_err(GrantError::Io)?;
-            if !paths.dir.try_exists()? {
-                return Err(GrantError::SessionMissing(paths.dir.clone()));
-            }
-            Ok(session_permissions_path(&paths))
-        }
-        GrantScope::Workspace => {
-            let root = session_root();
-            if !root.try_exists()? {
-                fs::create_dir_all(&root)?;
-            }
-            Ok(workspace_permissions_path())
-        }
+fn resolve_target() -> Result<PathBuf, GrantError> {
+    let root = session_root();
+    if !root.try_exists()? {
+        fs::create_dir_all(&root)?;
     }
+    Ok(permissions_path())
 }
 
-pub fn grant(scope: GrantScope<'_>, args_prefix: &[String]) -> Result<GrantOutcome, GrantError> {
+pub fn grant(args_prefix: &[String]) -> Result<GrantOutcome, GrantError> {
     if args_prefix.is_empty() || args_prefix.iter().any(|s| s.is_empty()) {
         return Err(GrantError::ArgsEmpty);
     }
     let args_prefix: Vec<String> = args_prefix.to_vec();
-    let target = resolve_target(scope)?;
+    let target = resolve_target()?;
     let existing = load_rules_from_path(&target, "grant");
     for rule in &existing {
         if rule.kind != PermissionKind::Command {
@@ -330,15 +302,15 @@ pub fn grant(scope: GrantScope<'_>, args_prefix: &[String]) -> Result<GrantOutco
     Ok(GrantOutcome::Appended(target))
 }
 
-/// Persist a `read` rule for `path` at the given scope. Mirrors
+/// Persist a `read` rule for `path`. Mirrors
 /// [`grant`] but for the path matcher: `read` rules are allow-only, so
 /// an existing identical rule is a no-op and a fresh rule is appended
 /// (there is no read deny to conflict with).
-pub fn grant_read(scope: GrantScope<'_>, path: &str) -> Result<GrantOutcome, GrantError> {
+pub fn grant_read(path: &str) -> Result<GrantOutcome, GrantError> {
     if path.trim().is_empty() {
         return Err(GrantError::ArgsEmpty);
     }
-    let target = resolve_target(scope)?;
+    let target = resolve_target()?;
     let existing = load_rules_from_path(&target, "grant");
     for rule in &existing {
         if rule.kind != PermissionKind::Read {
@@ -354,16 +326,16 @@ pub fn grant_read(scope: GrantScope<'_>, path: &str) -> Result<GrantOutcome, Gra
     Ok(GrantOutcome::Appended(target))
 }
 
-/// Persist an `allow:true` `write` rule for `path` at the given scope.
+/// Persist an `allow:true` `write` rule for `path`.
 /// Mirrors [`grant`] and [`grant_read`] but for the write path matcher:
 /// an existing identical `allow:true` rule is a no-op, an existing
 /// identical `allow:false` rule is a conflict (edit manually), and a
 /// fresh rule is appended.
-pub fn grant_write(scope: GrantScope<'_>, path: &str) -> Result<GrantOutcome, GrantError> {
+pub fn grant_write(path: &str) -> Result<GrantOutcome, GrantError> {
     if path.trim().is_empty() {
         return Err(GrantError::ArgsEmpty);
     }
-    let target = resolve_target(scope)?;
+    let target = resolve_target()?;
     let existing = load_rules_from_path(&target, "grant");
     for rule in &existing {
         if rule.kind != PermissionKind::Write {

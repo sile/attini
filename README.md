@@ -148,7 +148,7 @@ export DEEPSEEK_API_KEY=sk-...
 ```sh
 attini tell [--max-tokens N] [--temperature N] [--command-timeout N] [--stdin] [--quote PATH]... "<PROMPT>"
 
-attini approve [-s NAME] [--grant oneshot|session|workspace] [--command-timeout N]
+attini approve [--grant] [--command-timeout N]
 ```
 
 `--stdin` reads standard input (until EOF) and appends it to the prompt as a
@@ -160,7 +160,7 @@ empty.
 `--quote PATH` / `-q PATH` appends another session's last reply (what
 `attini last` prints) to the prompt as a `--- <PATH> last reply ---` block, so
 context from a session in another directory is carried over without `cd` and a
-pipe. `PATH` is a session directory (`.attini/<NAME>`), not a session name;
+pipe. `PATH` is a session directory (`.attini`);
 repeat the flag to quote several sessions. The blocks come in flag order,
 before any `--stdin` block. The quoted session is read, not locked or written.
 It is an error if `PATH` is not a session directory, has no reply yet, is
@@ -211,7 +211,7 @@ produced or replayed, and `temperature` is always effective.
 ### Approving (`attini approve`)
 
 ```sh
-attini approve [-s NAME] [--grant oneshot|session|workspace]
+attini approve [--grant]
 ```
 
 `approve` resumes a **stopped** session, which is the same human act — "yes, go
@@ -223,7 +223,7 @@ on" — however the stop happened:
   workspace**. The read case is a **one-shot** grant by default: that single
   call is allowed through, nothing is written to `permissions.jsonl`, and a
   later read of the same path asks again. To make it stick, use
-  `--grant session|workspace` (which appends a `read` rule —
+  `--grant` (which appends a `read` rule —
   workspace-relative inside the workspace, absolute outside it), or add a
   `read` rule to `permissions.jsonl` by hand.
 - **Transport failure** (a model call failed at the connection level — reset,
@@ -244,7 +244,7 @@ the two paths stay connected:
 
 ```
 tell loop exceeded max_turns=100; to continue this session run:
-  `attini approve -s main` (or give a new instruction with `attini tell -s main "..."`)
+  `attini approve` (or give a new instruction with `attini tell "..."`)
 ```
 
 If you actually want to change direction, use `attini tell` with a new prompt
@@ -259,14 +259,10 @@ starts an unintended model turn. `approve` has no positional, so `attini approve
 --approv` fails cleanly as an unknown flag. (`attini agent --approve` was
 removed, not deprecated.)
 
-`--grant SCOPE` folds a persistent auto-approve rule into the approval, so you
-do not have to edit `permissions.jsonl` by hand afterward:
-
-| `SCOPE` | Effect |
-|---|---|
-| `oneshot` | approve only, persist nothing (the default) |
-| `session` | approve, then append a rule to the session `permissions.jsonl` |
-| `workspace` | approve, then append it to the workspace-wide `permissions.jsonl` |
+`--grant` (a flag with no argument) folds a persistent auto-approve rule into
+the approval, so you do not have to edit `permissions.jsonl` by hand afterward.
+Without `--grant` the call is approved for this run only and nothing is
+persisted.
 
 What gets persisted depends on the pending call's **kind**: a `command` stores
 its args-prefix (`{"type":"command","allow":true,"args_prefix":[...]}`), a
@@ -274,8 +270,7 @@ its args-prefix (`{"type":"command","allow":true,"args_prefix":[...]}`), a
 allow-only, so `allow` is omitted), and a `patch` stores its path as a `write`
 rule (`{"type":"write","allow":true,"path":...}`). Inside the workspace that
 path is workspace-relative, the shape rules are written in; outside it, the
-absolute path is kept. `SCOPE` keeps the same meaning throughout — how long the
-grant lives — so one flag covers all three kinds.
+absolute path is kept.
 
 Approval and grant are independent: the approval always stands, and a grant that
 cannot be written (already granted, a conflicting deny rule, or an I/O error) is
@@ -299,34 +294,34 @@ When an `attini tell` invocation starts, a one-line diagnostic is printed to
 stderr (never stdout, so streamed content and `| jq`/redirects stay clean):
 
 ```
-[tell] model=deepseek-flash session=main ctx=20736
+[tell] model=deepseek-flash ctx=20736
 ```
 
-`model=`/`session=` show which session/model is about to advance, and `ctx=` is
+`model=` shows the model about to advance, and `ctx=` is
 the **current** conversation size (the last recorded `prompt_tokens`, not the
 cumulative billed total) — so you can see how close the session is to
 compaction before it runs. `ATTINI_STATUS_LINE=0` disables the line.
 
 ### Inspecting sessions
 
-attini keeps no abstraction over session data. A session is a directory under
-`.attini/<NAME>/` holding `conversation.jsonl` (append-only JSONL), `pending.json`
+attini keeps no abstraction over session data. The state lives directly under
+`.attini/`: `conversation.jsonl` (append-only JSONL), `pending.json`
 (when a turn stopped for approval), a `scratchpad/`, and a `LOCK`.
-You can list, read, or delete sessions with ordinary shell tools:
+You can list, read, or delete the state with ordinary shell tools:
 
 ```sh
-ls .attini/                       # list sessions
-cat .attini/main/conversation.jsonl   # the raw record log
-tail -f .attini/main/conversation.jsonl
-rm -rf .attini/main/              # delete a session (also clears its scratchpad)
+ls .attini/
+cat .attini/conversation.jsonl   # the raw record log
+tail -f .attini/conversation.jsonl
+rm -rf .attini/                  # delete the state (also clears its scratchpad)
 ```
 
 A few read-only helpers remain, for cases where parsing the log by hand is
 tedious. None of them acquire the session `LOCK` or write to the conversation log:
 
 ```sh
-attini status   -s NAME [--json]   # lock + summary + pending calls + aggregate metrics
-attini last     -s NAME            # the model's reply to the last prompt (or the pending approval)
+attini status [--json]   # lock + summary + pending calls + aggregate metrics
+attini last              # the model's reply to the last prompt (or the pending approval)
 ```
 
 There is no manual `prune`: `conversation.jsonl` is append-only, but once it grows
@@ -337,10 +332,8 @@ Permissions live in plain `permissions.jsonl` files -- **JSONL**: one rule per
 line, `#` comments allowed, edited by hand. Each rule has `type` (`command`,
 `read`, or `write`); `command` and `write` rules carry `allow`
 (`true`/`false`), while `read` rules are allow-only and omit it. The layer a
-rule belongs to is the file it lives in: `.attini/permissions.jsonl`
-(workspace) or `.attini/<NAME>/permissions.jsonl` (session). Evaluation is
-last-match-wins over `workspace ++ session`, so a session rule overrides a
-workspace one.
+rules live in is `.attini/permissions.jsonl`. Evaluation is
+last-match-wins in file order.
 
 ```jsonl
 # allow cargo test
@@ -399,7 +392,7 @@ them must resolve inside the workspace or a granted `read` root, so
 `git diff -- /etc/passwd` still parks.
 
 A built-in approval is recorded with `scope: "builtin"` in the `tool_approval`
-history, distinct from a `workspace`/`session` rule, and prints
+history, distinct from a `workspace` rule, and prints
 `[command] auto-approve (built-in read-only): ...` to stderr. Future rounds
 extend the same treatment to plain readers (`cat`, `grep`, `rg`, ...). See
 [the design](docs/design/safe-command-auto-approve.md).
@@ -429,18 +422,18 @@ reissue it. attini therefore instructs the model to place an approval-gated call
 last in the turn (or emit it alone); read-only calls may be freely batched and may
 precede an approval-gated call.
 
-For longer tasks the model may keep its own working notes under the session's
-scratchpad directory (`.attini/{NAME}/scratchpad/`) using `patch`; those files are
+For longer tasks the model may keep its own working notes under the
+scratchpad directory (`.attini/scratchpad/`) using `patch`; those files are
 not tracked by git and never appear in `git diff`. Because they are non-tracked,
 `patch` writes there are still shown for approval (they are not auto-applied).
 
 **Lifecycle:** scratchpad files are not auto-cleaned during a session — there is no
-time- or size-based cleanup. They persist until you delete the session directory
-yourself (`rm -rf .attini/<NAME>/`).
+time- or size-based cleanup. They persist until you delete the state directory
+yourself (`rm -rf .attini/`).
 
 ## Last turn (read-only)
 
-`attini last [-s NAME]` prints the end of a session: the `assistant` records that
+`attini last` prints the end of a session: the `assistant` records that
 followed the last `user` record, as plain text -- the model's reply, with no prompt,
 no tool calls and no tool results. When the session stopped on a permission request it
 prints that request instead (`waiting for approval: ...`), because a stopped session
@@ -452,10 +445,10 @@ for a session that stopped when the machine or process restarted. It is also the
 sending half of a hand-off between sessions:
 
 ```sh
-attini last -s main
-attini -s main last | (cd ../other-repo && attini tell --stdin "Continue.")
+attini last
+attini last | (cd ../other-repo && attini tell --stdin "Continue.")
 # or, without the pipe:
-(cd ../other-repo && attini tell --quote ../this-repo/.attini/main "Continue.")
+(cd ../other-repo && attini tell --quote ../this-repo/.attini "Continue.")
 ```
 
 ## Environment variables
@@ -464,7 +457,6 @@ attini -s main last | (cd ../other-repo && attini tell --stdin "Continue.")
 | --- | --- |
 | `DEEPSEEK_API_KEY` | API key (required). Use any non-empty value for local servers that ignore auth. |
 | `DEEPSEEK_BASE_URL` | OpenAI-compatible API base URL (optional). Default: `https://api.deepseek.com`. Trailing slash is stripped; `/chat/completions` is appended. Example: `http://host:8888/v1`. |
-| `ATTINI_SESSION_NAME` | Default session name when `-s/--session` (or a positional `<SESSION>`) is omitted. Precedence: CLI flag, then this env var, then `main`. |
 | `ATTINI_MODEL_NAME` | Default model name when `--model` is omitted. Precedence: CLI flag, then this env var, then the built-in default. |
 | `ATTINI_MAX_TOKENS` | Default completion-token cap when `--max-tokens` is omitted. Precedence: CLI flag, then this env var, then the model's own default (no cap). |
 | `ATTINI_TEMPERATURE` | Default sampling temperature when `--temperature` is omitted. Precedence: CLI flag, then this env var, then 0 (deterministic). |
