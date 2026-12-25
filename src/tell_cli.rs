@@ -17,7 +17,8 @@ use crate::sansio::agent::{
 use crate::sansio::deepseek::{ChatMessage, ChatRequest, ImagePart, ImageRef, ToolCall, ToolDef};
 use crate::sansio::image::{base64_encode, sha256_hex, sniff_format};
 use crate::sansio::permissions::{
-    Authorization, AutoDecision, Judgment, Rule, RuleScope, evaluate, evaluate_write,
+    Authorization, AutoDecision, Judgment, PermissionKind, Rule, RuleScope, evaluate,
+    evaluate_write,
 };
 use crate::sansio::safe_command::{Safety, safe_read_only};
 use crate::session::{
@@ -214,7 +215,6 @@ pub const RECORDS_TOTAL_MAX_CHARS: usize = 250_000;
 pub const CONVERSATION_PRUNE_TRIGGER_BYTES: u64 = 100 * 1024 * 1024;
 
 pub struct TellConfig {
-    pub session_name: String,
     pub model: String,
     /// Maximum completion tokens per model call. `None` uses the
     /// model's own default; `Some(n)` caps response size / cost.
@@ -240,11 +240,10 @@ pub struct TellConfig {
     /// default (`Some(0.0)`, deterministic code editing); `Some(t)`
     /// overrides it.
     pub temperature: Option<f64>,
-    /// Requested one-shot grant to run alongside a `Continuation::Approve`:
-    /// `attini approve --grant <SCOPE>`. Persists an auto-approve rule for
-    /// the approved command's argv-prefix after the approval succeeds.
-    /// `None` for every other entry point.
-    pub grant_request: GrantRequest,
+    /// Whether `attini approve --grant` was given: persist an auto-approve
+    /// rule for the approved call after the approval succeeds.
+    /// `false` for every other entry point.
+    pub remember_grant: bool,
     /// Whether the model used for this invocation should follow the
     /// session's most recent `invocation_start.model` rather than the
     /// `model` field above. Set by `attini approve` (whose plan and
@@ -372,24 +371,6 @@ fn read_images(
 /// would have to be aborted by hand. `0` disables the cap entirely.
 pub const DEFAULT_COMMAND_TIMEOUT_SECONDS: u64 = 180;
 
-/// The `--grant SCOPE` value accepted by `attini approve`.
-///
-/// `Oneshot` is the default: approve the pending call and persist
-/// nothing. `Session` / `Workspace` additionally append the approved
-/// command's argv-prefix as an auto-approve rule to the corresponding
-/// `permissions.jsonl`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GrantRequest {
-    /// No grant was requested (`--grant` omitted, or not an approve run).
-    None,
-    /// `--grant oneshot`: persist nothing (the default approve behavior).
-    Oneshot,
-    /// `--grant session`: append to the session-local `permissions.jsonl`.
-    Session,
-    /// `--grant workspace`: append to the workspace-wide `permissions.jsonl`.
-    Workspace,
-}
-
 pub const DEFAULT_TURN_TOOL_CALL_LIMIT: usize = 20;
 pub const DEFAULT_TOOL_CALL_RATE_CALLS: usize = 60;
 pub const DEFAULT_TOOL_CALL_RATE_WINDOW_SECS: u64 = 60;
@@ -490,7 +471,7 @@ pub enum TellOutcome {
 }
 
 pub fn run(cfg: TellConfig, cont: Continuation) -> io::Result<TellOutcome> {
-    let mut session = Session::open(&cfg.session_name)?;
+    let mut session = Session::open()?;
     let mut cfg = cfg;
     // `attini approve` follows the session's own model so its plan and
     // summariser calls run on the same model the conversation has been
@@ -515,8 +496,7 @@ pub fn run(cfg: TellConfig, cont: Continuation) -> io::Result<TellOutcome> {
     // runs again after a grant appends a rule mid-invocation, so the new
     // rule is honoured for the rest of this invocation rather than only
     // from the next one.
-    let mut executor =
-        ToolExecutor::new(&cfg.workspace_root, Vec::new(), cfg.session_name.clone())?;
+    let mut executor = ToolExecutor::new(&cfg.workspace_root, Vec::new())?;
     refresh_executor_permissions(&mut executor, &cfg)?;
 
     // Read the `--image` files now, before the turn begins and before any
@@ -544,10 +524,7 @@ pub fn run(cfg: TellConfig, cont: Continuation) -> io::Result<TellOutcome> {
     // ATTINI_STATUS_LINE=0.
     if std::env::var("ATTINI_STATUS_LINE").as_deref() != Ok("0") {
         let ctx_tokens = session.latest_prompt_tokens().ok().flatten().unwrap_or(0);
-        eprintln!(
-            "{}",
-            render_tell_status_line(&cfg.model, &cfg.session_name, ctx_tokens)
-        );
+        eprintln!("{}", render_tell_status_line(&cfg.model, ctx_tokens));
     }
 
     let mut counters = Counters::default();
@@ -607,8 +584,7 @@ pub fn run(cfg: TellConfig, cont: Continuation) -> io::Result<TellOutcome> {
             eprintln!("attini: {message}");
             eprintln!(
                 "attini: this looks like a transient transport failure; run \
-                 `attini approve -s {}` to re-issue the same request",
-                cfg.session_name
+                 `attini approve` to re-issue the same request"
             );
             Ok(TellOutcome::Exit(ExitCode::from(EXIT_ERROR)))
         }
@@ -625,11 +601,8 @@ pub fn run(cfg: TellConfig, cont: Continuation) -> io::Result<TellOutcome> {
 /// touching stdout. `ctx=` is the current conversation size (the last
 /// recorded `prompt_tokens`) handed in by the caller; it is not the
 /// cumulative billed total.
-fn render_tell_status_line(model: &str, session_name: &str, ctx_tokens: u64) -> String {
-    format!(
-        "[tell] model={} session={} ctx={}",
-        model, session_name, ctx_tokens,
-    )
+fn render_tell_status_line(model: &str, ctx_tokens: u64) -> String {
+    format!("[tell] model={} ctx={}", model, ctx_tokens)
 }
 
 enum Driven {
@@ -836,7 +809,7 @@ fn drive(
         }
     );
 
-    let mut messages = build_initial_messages(session, cfg, decline_tools)?;
+    let mut messages = build_initial_messages(session, decline_tools)?;
 
     // The `Prompt` path appends a fresh user record before the model
     // call; `Retry` re-issues the existing conversation as-is. Any
@@ -882,7 +855,7 @@ fn drive(
             // but applied only after every approval has succeeded, so a
             // rejected/broken pending set never leaves a grant behind. See
             // [`plan_grant`] for the up-front checks.
-            let grant = plan_grant(cfg.grant_request, &pendings, executor.root())?;
+            let grant = plan_grant(cfg.remember_grant, &pendings, executor.root())?;
             for pending in &pendings {
                 session.append(&SessionRecord::ToolApproval {
                     ts: now_unix_millis(),
@@ -902,11 +875,9 @@ fn drive(
                 // freshly granted `read` (or `write`) rule takes effect for
                 // the rest of this invocation. Without this the executor
                 // kept the snapshot taken before the grant, so an approved
-                // `--grant session|workspace` only applied from the *next*
+                // `--grant` only applied from the *next*
                 // invocation — a later read of the very path just granted
-                // was still denied. (`--grant oneshot` was unaffected: it
-                // passes the extra root to the single executed call
-                // directly rather than through the executor's roots.)
+                // was still denied.
                 if let Err(e) = refresh_executor_permissions(&mut *executor, cfg) {
                     eprintln!("[approve] warning: could not reload permissions after grant: {e}");
                 }
@@ -932,12 +903,9 @@ fn drive(
     }
 
     let tools = build_tool_defs();
-    let rules = permissions::load(&cfg.session_name)?;
-    // Rule chain in increasing precedence: workspace, then session.
-    let permission_layers: Vec<(RuleScope, &[Rule])> = vec![
-        (RuleScope::Workspace, rules.workspace.as_slice()),
-        (RuleScope::Session, rules.session.as_slice()),
-    ];
+    let rules = permissions::load()?;
+    let permission_layers: Vec<(RuleScope, &[Rule])> =
+        vec![(RuleScope::Workspace, rules.rules.as_slice())];
     let mut gate = ToolCallGate::new(cfg);
 
     // Empty-resume guard: an `attini approve` whose resumed turn comes
@@ -1240,9 +1208,7 @@ fn drive(
 
 /// Build the error message shown when `tell` runs out of turns. The
 /// continuation command is placed on its own line so it can be copied
-/// verbatim; the session is taken from `-s` / `ATTINI_SESSION_NAME`
-/// (defaulting to `main`), so it is omitted here rather than restating
-/// a name that is already implicit in context. Exit code stays the
+/// verbatim. Exit code stays the
 /// generic 1 (a `tell` loop that used all its turns is a runtime
 /// failure, not a success).
 fn max_turns_error(max_turns: usize) -> String {
@@ -1255,20 +1221,23 @@ fn max_turns_error(max_turns: usize) -> String {
 
 /// Load the persistent permissions and (re)inject them into `executor`:
 /// the canonicalised extra read roots (from `read` rules) and the
-/// flattened `write` rules (workspace layer first, then session). Called
+/// `write` rules. Called
 /// once at startup and again after a `--grant` appends a rule, so a
 /// freshly granted `read`/`write` rule applies to the remainder of the
-/// current invocation rather than only from the next one. Rules from both
-/// layers are concatenated; last-match-wins is preserved because
+/// current invocation rather than only from the next one.
+/// Last-match-wins is preserved because
 /// `evaluate_write` walks the slice in order.
 fn refresh_executor_permissions(executor: &mut ToolExecutor, cfg: &TellConfig) -> io::Result<()> {
-    let loaded = permissions::load(&cfg.session_name)?;
+    let loaded = permissions::load()?;
     let candidates: Vec<PathBuf> = loaded.extra_read_paths.iter().map(PathBuf::from).collect();
     let extra_read_roots = canonicalise_extra_read_roots(&cfg.workspace_root, candidates);
     executor.set_extra_read_roots(extra_read_roots);
-    let mut write_rules: Vec<Rule> = Vec::new();
-    write_rules.extend(loaded.workspace.iter().cloned());
-    write_rules.extend(loaded.session.iter().cloned());
+    let write_rules: Vec<Rule> = loaded
+        .rules
+        .iter()
+        .filter(|r| r.kind == PermissionKind::Write)
+        .cloned()
+        .collect();
     executor.set_write_rules(write_rules);
     Ok(())
 }
@@ -1297,11 +1266,7 @@ fn canonicalise_extra_read_roots(
     out
 }
 
-fn build_initial_messages(
-    session: &Session,
-    cfg: &TellConfig,
-    decline_tools: bool,
-) -> io::Result<Vec<ChatMessage>> {
+fn build_initial_messages(session: &Session, decline_tools: bool) -> io::Result<Vec<ChatMessage>> {
     let mut messages = Vec::new();
     // Compaction is cumulative: the newest summary already folds in every
     // older one, so only it is sent. Sending every summary ever written
@@ -1313,9 +1278,7 @@ fn build_initial_messages(
             summary.text
         )));
     }
-    messages.push(ChatMessage::System(render_scratchpad_note(
-        &cfg.session_name,
-    )));
+    messages.push(ChatMessage::System(render_scratchpad_note()));
     messages.push(ChatMessage::System(render_tool_batching_note()));
     if decline_tools {
         messages.push(ChatMessage::System(render_tools_declined_note()));
@@ -1332,17 +1295,16 @@ fn build_initial_messages(
 /// files are not git-tracked those edits still go through the
 /// approval prompt, so the note is honest about that rather than
 /// promising an auto-approve free zone.
-fn render_scratchpad_note(session_name: &str) -> String {
-    format!(
-        "# Working notes\n\n\
-         You may keep working notes / scratchpad files under \
-         `.attini/{session_name}/scratchpad/` (relative to the workspace root). \
-         This per-session directory is not tracked by git and never appears in \
-         `git diff`. Use it for checklists, intermediate findings, or step lists \
-         that would otherwise clutter the conversation. Because files there are \
-         not tracked, `patch` writes are permitted but are shown for approval, \
-         like any other non-tracked write.\n"
-    )
+fn render_scratchpad_note() -> String {
+    "# Working notes\n\n\
+     You may keep working notes / scratchpad files under \
+     `.attini/scratchpad/` (relative to the workspace root). \
+     This directory is not tracked by git and never appears in \
+     `git diff`. Use it for checklists, intermediate findings, or step lists \
+     that would otherwise clutter the conversation. Because files there are \
+     not tracked, `patch` writes are permitted but are shown for approval, \
+     like any other non-tracked write.\n"
+        .to_string()
 }
 
 /// Tell the model how to batch tool calls within a single turn so a
@@ -2277,8 +2239,7 @@ fn emit_suggested_rule(argv: &[String]) {
     };
     let prefix_display = shell_escape_argv(&prefix);
     eprintln!("suggested rule (fold into the next approve):");
-    eprintln!("  attini approve --grant session      # allow {prefix_display} (session-local)");
-    eprintln!("  attini approve --grant workspace    # allow {prefix_display} (workspace-wide)");
+    eprintln!("  attini approve --grant              # allow {prefix_display}");
 }
 
 /// Truncate an argv to the prefix an auto-approve rule should use: at most
@@ -2310,21 +2271,20 @@ enum GrantIntent {
 /// A grant that cannot be formed is an error, not a silent no-op: if the
 /// pending call(s) are not exactly one grantable call, or the prefix/path
 /// cannot be derived, `--grant` is rejected before any approval is
-/// recorded. `--grant oneshot` (and no grant at all) never persist
-/// anything and therefore never depend on the pending set.
+/// recorded. Without `--grant` nothing is persisted and nothing depends
+/// on the pending set.
 ///
 /// `attini approve` on a session with no pending call (it stopped at
 /// `max_turns`) falls back to a plain continuation, in which case there is
 /// nothing to grant: `--grant` is silently ignored there rather than
 /// errored, since the human's intent was simply "keep going".
 fn plan_grant(
-    request: GrantRequest,
+    remember: bool,
     pendings: &[Pending],
     workspace_root: &std::path::Path,
 ) -> io::Result<Option<GrantIntent>> {
-    match request {
-        GrantRequest::None | GrantRequest::Oneshot => return Ok(None),
-        GrantRequest::Session | GrantRequest::Workspace => {}
+    if !remember {
+        return Ok(None);
     }
     let [pending] = pendings else {
         return Err(io::Error::other(
@@ -2404,15 +2364,13 @@ fn plan_grant(
 /// call has been approved. The approval already stands, so any failure is
 /// reported as a one-line warning rather than rolling the approval back.
 fn apply_grant(cfg: &TellConfig, intent: &GrantIntent) {
-    let scope = match cfg.grant_request {
-        GrantRequest::Session => permissions::GrantScope::Session(&cfg.session_name),
-        GrantRequest::Workspace => permissions::GrantScope::Workspace,
-        GrantRequest::None | GrantRequest::Oneshot => return,
-    };
+    if !cfg.remember_grant {
+        return;
+    }
     let outcome = match intent {
-        GrantIntent::Command(argv_prefix) => permissions::grant(scope, argv_prefix),
-        GrantIntent::Read(path) => permissions::grant_read(scope, path),
-        GrantIntent::Write(path) => permissions::grant_write(scope, path),
+        GrantIntent::Command(argv_prefix) => permissions::grant(argv_prefix),
+        GrantIntent::Read(path) => permissions::grant_read(path),
+        GrantIntent::Write(path) => permissions::grant_write(path),
     };
     let display = match intent {
         GrantIntent::Command(argv_prefix) => shell_escape_argv(argv_prefix),
@@ -3954,7 +3912,6 @@ mod tests {
         session_max: Option<usize>,
     ) -> TellConfig {
         TellConfig {
-            session_name: String::new(),
             model: String::new(),
             max_tokens: None,
             workspace_root: PathBuf::new(),
@@ -3964,7 +3921,7 @@ mod tests {
             session_tool_call_max: session_max,
             authorization: Authorization::PerTool,
             temperature: None,
-            grant_request: GrantRequest::None,
+            remember_grant: false,
             command_timeout_seconds: None,
             compaction_trigger_kb: None,
             follow_session_model: false,
@@ -4453,20 +4410,17 @@ mod tests {
     // -------------------------------------------------------------
 
     #[test]
-    fn status_line_render_includes_session_and_ctx() {
-        let line = render_tell_status_line("deepseek-v4-flash", "main", 20736);
-        assert_eq!(
-            line,
-            "[tell] model=deepseek-v4-flash session=main ctx=20736"
-        );
+    fn status_line_render_includes_model_and_ctx() {
+        let line = render_tell_status_line("deepseek-v4-flash", 20736);
+        assert_eq!(line, "[tell] model=deepseek-v4-flash ctx=20736");
     }
 
     #[test]
     fn status_line_uses_passed_ctx_as_current_size() {
-        let line = render_tell_status_line("m", "s", 1000);
+        let line = render_tell_status_line("m", 1000);
         assert!(line.contains("ctx=1000"));
         assert!(line.contains("model=m"));
-        assert!(line.contains("session=s"));
+        assert!(!line.contains("session="));
     }
 
     // -------------------------------------------------------------
@@ -4480,7 +4434,6 @@ mod tests {
         // The continuation command sits on its own line, ready to copy,
         // and does not restate the (implicit) session name.
         assert!(msg.contains("\nattini approve  # or give a new instruction"));
-        assert!(!msg.contains("-s "));
     }
 
     #[test]
@@ -4776,26 +4729,17 @@ mod tests {
     }
 
     #[test]
-    fn plan_grant_none_and_oneshot_never_persist() {
+    fn plan_grant_without_remember_never_persists() {
         let root = std::env::temp_dir();
         let pendings = vec![command_pending("c1", &["cargo", "test"])];
-        assert!(
-            plan_grant(GrantRequest::None, &pendings, &root)
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            plan_grant(GrantRequest::Oneshot, &pendings, &root)
-                .unwrap()
-                .is_none()
-        );
+        assert!(plan_grant(false, &pendings, &root).unwrap().is_none());
     }
 
     #[test]
-    fn plan_grant_session_resolves_command_prefix() {
+    fn plan_grant_resolves_command_prefix() {
         let root = std::env::temp_dir();
         let pendings = vec![command_pending("c1", &["cargo", "test", "--all"])];
-        match plan_grant(GrantRequest::Session, &pendings, &root).unwrap() {
+        match plan_grant(true, &pendings, &root).unwrap() {
             Some(GrantIntent::Command(prefix)) => {
                 assert_eq!(prefix, vec!["cargo".to_string(), "test".to_string()]);
             }
@@ -4823,7 +4767,7 @@ mod tests {
         std::fs::write(&file, "hi").expect("write");
         let edit = r#"{"kind":"add","path":"sub/note.txt","content":"new"}"#;
         let pendings = vec![patch_pending("p1", edit)];
-        match plan_grant(GrantRequest::Session, &pendings, &dir).unwrap() {
+        match plan_grant(true, &pendings, &dir).unwrap() {
             Some(GrantIntent::Write(path)) => assert_eq!(path, "sub/note.txt"),
             other => panic!("expected a write grant, got {other:?}"),
         }
@@ -4845,7 +4789,7 @@ mod tests {
             r#"{"kind":"update","path":"sub/note.txt","before":"HI","after":"bye"}"#
         );
         let pendings = vec![patch_pending("p1", edits)];
-        match plan_grant(GrantRequest::Session, &pendings, &dir).unwrap() {
+        match plan_grant(true, &pendings, &dir).unwrap() {
             Some(GrantIntent::Write(path)) => assert_eq!(path, "sub/note.txt"),
             other => panic!("expected a write grant, got {other:?}"),
         }
@@ -4861,7 +4805,7 @@ mod tests {
             r#"{"kind":"add","path":"b.txt","content":"y"}"#
         );
         let pendings = vec![patch_pending("p1", edit)];
-        let err = plan_grant(GrantRequest::Session, &pendings, &root).unwrap_err();
+        let err = plan_grant(true, &pendings, &root).unwrap_err();
         assert!(err.to_string().contains("multiple paths"), "{err}");
     }
 
@@ -4872,12 +4816,12 @@ mod tests {
             command_pending("c1", &["cargo", "test"]),
             command_pending("c2", &["git", "status"]),
         ];
-        let err = plan_grant(GrantRequest::Workspace, &pendings, &root).unwrap_err();
+        let err = plan_grant(true, &pendings, &root).unwrap_err();
         assert!(err.to_string().contains("ambiguous"), "{err}");
     }
 
     #[test]
-    fn plan_grant_session_resolves_read_path() {
+    fn plan_grant_resolves_read_path() {
         let dir = std::env::temp_dir().join(format!("attini-plan-grant-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let file = dir.join("outside.txt");
@@ -4885,7 +4829,7 @@ mod tests {
         // A workspace root elsewhere makes the absolute target "outside".
         let root = std::env::temp_dir().join("attini-plan-grant-other");
         let pendings = vec![read_pending("r1", &file.display().to_string())];
-        match plan_grant(GrantRequest::Session, &pendings, &root).unwrap() {
+        match plan_grant(true, &pendings, &root).unwrap() {
             Some(GrantIntent::Read(path)) => {
                 assert_eq!(path, file.canonicalize().unwrap().display().to_string());
             }
@@ -4899,7 +4843,7 @@ mod tests {
     fn plan_grant_rejects_unresolvable_read() {
         let root = std::env::temp_dir();
         let pendings = vec![read_pending("r1", "no-such-file-xyz.txt")];
-        let err = plan_grant(GrantRequest::Session, &pendings, &root).unwrap_err();
+        let err = plan_grant(true, &pendings, &root).unwrap_err();
         assert!(err.to_string().contains("no resolvable path"), "{err}");
     }
 
@@ -5077,7 +5021,7 @@ mod tests {
         let workspace =
             std::env::temp_dir().join(format!("attini-read-approval-ws-{}", std::process::id()));
         std::fs::create_dir_all(&workspace).unwrap();
-        let executor = ToolExecutor::new(&workspace, Vec::new(), "t".to_string()).unwrap();
+        let executor = ToolExecutor::new(&workspace, Vec::new()).unwrap();
         let cwd_file = std::env::current_dir().unwrap().join("Cargo.toml");
         if !cwd_file.exists() {
             // Unexpected working directory; skip rather than false-fail.
@@ -5109,7 +5053,7 @@ mod tests {
             std::env::temp_dir().join(format!("attini-read-paused-ws-{}", std::process::id()));
         std::fs::create_dir_all(&workspace).unwrap();
         std::fs::write(workspace.join("note.txt"), "hi").unwrap();
-        let executor = ToolExecutor::new(&workspace, Vec::new(), "t".to_string()).unwrap();
+        let executor = ToolExecutor::new(&workspace, Vec::new()).unwrap();
         let tc = ToolCall {
             id: "call_p".to_string(),
             function_name: "read".to_string(),
@@ -5135,7 +5079,7 @@ mod tests {
         let workspace =
             std::env::temp_dir().join(format!("attini-builtin-git-{}", std::process::id()));
         std::fs::create_dir_all(&workspace).unwrap();
-        let executor = ToolExecutor::new(&workspace, Vec::new(), "t".to_string()).unwrap();
+        let executor = ToolExecutor::new(&workspace, Vec::new()).unwrap();
         let dec = builtin_read_only_decision(&executor, &argv(&["git", "status"]))
             .expect("git status is built-in safe");
         assert_eq!(dec.scope, RuleScope::BuiltIn);
@@ -5151,7 +5095,7 @@ mod tests {
             std::env::temp_dir().join(format!("attini-builtin-gitdc-{}", std::process::id()));
         let sub = workspace.join("sub");
         std::fs::create_dir_all(&sub).unwrap();
-        let executor = ToolExecutor::new(&workspace, Vec::new(), "t".to_string()).unwrap();
+        let executor = ToolExecutor::new(&workspace, Vec::new()).unwrap();
         // `git -C sub` retargets git at a subdirectory of the workspace;
         // that directory resolves inside a root, so it is approved.
         let dec = builtin_read_only_decision(&executor, &argv(&["git", "-C", "sub", "status"]))
@@ -5165,7 +5109,7 @@ mod tests {
         let workspace =
             std::env::temp_dir().join(format!("attini-builtin-git2-{}", std::process::id()));
         std::fs::create_dir_all(&workspace).unwrap();
-        let executor = ToolExecutor::new(&workspace, Vec::new(), "t".to_string()).unwrap();
+        let executor = ToolExecutor::new(&workspace, Vec::new()).unwrap();
         // `git -C` retargets; the directory is a path operand that must
         // resolve inside a granted root, so an outside directory parks.
         assert!(
@@ -5188,7 +5132,7 @@ mod tests {
         let workspace =
             std::env::temp_dir().join(format!("attini-builtin-git3-{}", std::process::id()));
         std::fs::create_dir_all(&workspace).unwrap();
-        let executor = ToolExecutor::new(&workspace, Vec::new(), "t".to_string()).unwrap();
+        let executor = ToolExecutor::new(&workspace, Vec::new()).unwrap();
         // A `--`-separated path in the workspace is fine...
         assert!(
             builtin_read_only_decision(&executor, &argv(&["git", "diff", "--", "."])).is_some()
@@ -5207,7 +5151,7 @@ mod tests {
         let workspace =
             std::env::temp_dir().join(format!("attini-builtin-git4-{}", std::process::id()));
         std::fs::create_dir_all(&workspace).unwrap();
-        let executor = ToolExecutor::new(&workspace, Vec::new(), "t".to_string()).unwrap();
+        let executor = ToolExecutor::new(&workspace, Vec::new()).unwrap();
         assert!(
             builtin_read_only_decision(&executor, &argv(&["git", "branch", "-D", "foo"])).is_none()
         );

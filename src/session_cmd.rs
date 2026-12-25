@@ -1,5 +1,5 @@
 //! Top-level session inspection subcommands (status / last).
-//! Session data lives under `.attini/<NAME>/`; attini
+//! State lives directly under `.attini/`; attini
 //! keeps no abstraction over it, so reading `conversation.jsonl` is done
 //! directly on the filesystem.
 
@@ -26,24 +26,23 @@ fn format_lock_status(status: LockStatus) -> String {
 /// Read-only overview of a session: current state (lock, pending
 /// calls, summary) plus aggregate metrics. The successor to the old
 /// `show` + `metrics` pair.
-pub fn run_status(name: &str, json: bool) -> io::Result<()> {
-    let paths = session_paths(name)?;
+pub fn run_status(json: bool) -> io::Result<()> {
+    let paths = session_paths();
     if !paths.dir.try_exists()? {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            format!("session {name:?} not found ({})", paths.dir.display()),
+            format!("session not found ({})", paths.dir.display()),
         ));
     }
     let lock = inspect_lock(&paths.lock);
     let summary = scan_conversation(&paths.conversation)?;
     let pending = read_pending_summary(&paths.pending)?;
-    let metrics = collect_session_metrics(name)?;
+    let metrics = collect_session_metrics()?;
 
     if json {
         println!(
             "{}",
             Json(&StatusJson {
-                name,
                 paths: &paths,
                 lock,
                 summary: &summary,
@@ -54,7 +53,6 @@ pub fn run_status(name: &str, json: bool) -> io::Result<()> {
         return Ok(());
     }
 
-    println!("session: {name}");
     println!("  dir: {}", paths.dir.display());
     println!("  lock: {}", format_lock_status(lock));
     print_summary(&summary);
@@ -145,12 +143,12 @@ fn render_waiting_lines(pending: &[PendingSummary]) -> Vec<String> {
 /// `pending.json`, no `LOCK`. Records are read in full (no summary
 /// cutoff), because the last turn is the end of the file as
 /// written.
-pub fn run_last(name: &str) -> io::Result<()> {
-    let paths = session_paths(name)?;
+pub fn run_last() -> io::Result<()> {
+    let paths = session_paths();
     if !paths.dir.try_exists()? {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            format!("session {name:?} not found ({})", paths.dir.display()),
+            format!("session not found ({})", paths.dir.display()),
         ));
     }
     let pending = read_pending_summary(&paths.pending)?.unwrap_or_default();
@@ -162,7 +160,7 @@ pub fn run_last(name: &str) -> io::Result<()> {
     }
     let reply = load_last_turn_reply(&paths.conversation)?;
     if reply.is_empty() {
-        println!("session {name:?}: no reply yet");
+        println!("no reply yet");
         return Ok(());
     }
     println!("{}", reply.join("\n\n"));
@@ -213,12 +211,12 @@ struct PerSessionMetrics {
     metrics: MetricsAggregate,
 }
 
-fn collect_session_metrics(name: &str) -> io::Result<PerSessionMetrics> {
-    let paths = session_paths(name)?;
+fn collect_session_metrics() -> io::Result<PerSessionMetrics> {
+    let paths = session_paths();
     if !paths.dir.try_exists()? {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            format!("session {name:?} not found ({})", paths.dir.display()),
+            format!("session not found ({})", paths.dir.display()),
         ));
     }
     let summary = scan_conversation(&paths.conversation)?;
@@ -235,7 +233,7 @@ fn collect_session_metrics(name: &str) -> io::Result<PerSessionMetrics> {
         || metrics_agg.prompt_cache_miss_tokens_total != token_agg.prompt_cache_miss_tokens_total
     {
         eprintln!(
-            "attini: session {name:?}: metrics_snapshot/token_usage token totals diverge, \
+            "attini: metrics_snapshot/token_usage token totals diverge, \
              using token_usage values (metrics_snapshot: prompt={} completion={}; \
              token_usage: prompt={} completion={})",
             metrics_agg.prompt_tokens_billed_total,
@@ -443,7 +441,6 @@ fn print_session_metrics_human_tail(m: &PerSessionMetrics) {
 /// holds the raw count of the log; `metrics` holds what is computed
 /// from it (turns, tool calls, totals, compaction, duration).
 struct StatusJson<'a> {
-    name: &'a str,
     paths: &'a SessionPaths,
     lock: LockStatus,
     summary: &'a ConversationSummary,
@@ -454,7 +451,6 @@ struct StatusJson<'a> {
 impl DisplayJson for StatusJson<'_> {
     fn fmt(&self, f: &mut JsonFormatter<'_, '_>) -> std::fmt::Result {
         f.object(|f| {
-            f.member("session", self.name)?;
             f.member("dir", self.paths.dir.to_string_lossy().as_ref())?;
             f.member("lock", lock_status_str(self.lock))?;
             f.member("summary", SummaryJson(self.summary))?;

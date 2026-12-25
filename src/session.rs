@@ -1,7 +1,7 @@
 //! Filesystem-backed session storage for the CLI agent
 //! (`attini tell`).
 //!
-//! Each session lives under `.attini/{SESSION_NAME}/` relative to
+//! The state lives directly under `.attini/` relative to
 //! the current working directory:
 //!
 //! - `LOCK` — exclusive lock file created with `O_EXCL` on open;
@@ -38,20 +38,20 @@ pub struct Session {
 }
 
 impl Session {
-    /// Open (or create) the session directory for `name` under
-    /// `.attini/` in the current working directory. Takes the LOCK
+    /// Open (or create) the state directory `.attini/` in the current
+    /// working directory. Takes the LOCK
     /// via `O_EXCL` and writes the holder's PID / start time. If the
     /// LOCK is stale (corrupted or holder dead), one retry is
     /// attempted; otherwise returns `Err(AlreadyExists)` with a hint.
-    pub fn open(name: &str) -> io::Result<Self> {
-        let paths = session_paths(name)?;
+    pub fn open() -> io::Result<Self> {
+        let paths = session_paths();
         fs::create_dir_all(&paths.dir)?;
         // Layer 2 free-write zone. Errors here surface as Session::open
         // failure: scratchpad is a hard prerequisite of the patch tool's
         // always-allow rule, so `warn + skip` would leave the invariant
         // silently broken.
         fs::create_dir_all(&paths.scratchpad)?;
-        let lock = acquire_lock_with_stale_retry(name, &paths.lock)?;
+        let lock = acquire_lock_with_stale_retry(&paths.lock)?;
         let writer = OpenOptions::new()
             .create(true)
             .append(true)
@@ -408,7 +408,7 @@ pub fn load_last_turn_reply(path: &Path) -> io::Result<Vec<String>> {
     Ok(reply)
 }
 
-/// Absolute paths for a session's on-disk artifacts. Computed
+/// Absolute paths for the on-disk state. Computed
 /// without touching the filesystem so read-only commands can use
 /// these without side effects.
 #[derive(Debug, Clone)]
@@ -417,41 +417,29 @@ pub struct SessionPaths {
     pub conversation: PathBuf,
     pub pending: PathBuf,
     pub lock: PathBuf,
-    /// Agent-writable free zone (`.attini/{NAME}/scratchpad/`). The
+    /// Agent-writable free zone (`.attini/scratchpad/`). The
     /// patch tool's Layer 2 always-allow rule covers everything under
     /// this directory regardless of git status; `Session::open`
     /// auto-creates it so the agent can rely on its existence.
     pub scratchpad: PathBuf,
 }
 
-/// Root directory (`.attini/`) that holds every session in the CWD.
+/// Root directory (`.attini/`) that holds attini state in the CWD.
 pub fn session_root() -> PathBuf {
     PathBuf::from(".attini")
 }
 
-/// Validate `name` and return the paths for its session. Does not
+/// Return the paths for the state directory. Does not
 /// create the directory nor take the LOCK.
-pub fn session_paths(name: &str) -> io::Result<SessionPaths> {
-    if name.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "session name must not be empty",
-        ));
-    }
-    if name.contains(|c: char| c == '/' || c == '\\' || c.is_control()) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "session name must not contain path separators or control characters",
-        ));
-    }
-    let dir = session_root().join(name);
-    Ok(SessionPaths {
+pub fn session_paths() -> SessionPaths {
+    let dir = session_root();
+    SessionPaths {
         conversation: dir.join("conversation.jsonl"),
         pending: dir.join("pending.json"),
         lock: dir.join("LOCK"),
         scratchpad: dir.join("scratchpad"),
         dir,
-    })
+    }
 }
 
 // -------------------------------------------------------------------
@@ -651,18 +639,18 @@ pub fn read_pending_summary(path: &Path) -> io::Result<Option<Vec<PendingSummary
 // LOCK acquisition (with stale detection)
 // -------------------------------------------------------------------
 
-fn acquire_lock_with_stale_retry(name: &str, lock_path: &Path) -> io::Result<File> {
+fn acquire_lock_with_stale_retry(lock_path: &Path) -> io::Result<File> {
     match acquire_lock(lock_path) {
         Ok(file) => Ok(file),
         Err(AcquireError::Io(e)) => Err(e),
         Err(AcquireError::Locked) => match inspect_lock(lock_path) {
-            LockStatus::PidAlive(pid) => Err(lock_conflict_error(name, lock_path, Some(pid))),
+            LockStatus::PidAlive(pid) => Err(lock_conflict_error(lock_path, Some(pid))),
             LockStatus::PidDead | LockStatus::Corrupted | LockStatus::None => {
                 let _ = fs::remove_file(lock_path);
                 match acquire_lock(lock_path) {
                     Ok(file) => Ok(file),
                     Err(AcquireError::Io(e)) => Err(e),
-                    Err(AcquireError::Locked) => Err(lock_conflict_error(name, lock_path, None)),
+                    Err(AcquireError::Locked) => Err(lock_conflict_error(lock_path, None)),
                 }
             }
         },
@@ -696,7 +684,7 @@ fn acquire_lock(path: &Path) -> Result<File, AcquireError> {
     Ok(file)
 }
 
-fn lock_conflict_error(name: &str, lock_path: &Path, holder_pid: Option<i32>) -> io::Error {
+fn lock_conflict_error(lock_path: &Path, holder_pid: Option<i32>) -> io::Error {
     let pid_hint = match holder_pid {
         Some(pid) => format!(" (holder pid {pid})"),
         None => String::new(),
@@ -704,7 +692,7 @@ fn lock_conflict_error(name: &str, lock_path: &Path, holder_pid: Option<i32>) ->
     io::Error::new(
         io::ErrorKind::AlreadyExists,
         format!(
-            "session {name:?} is locked{pid_hint}: {path}\n\
+            "session is locked{pid_hint}: {path}\n\
              If no attini process is actually holding it, remove the LOCK manually: \
              `rm {path}`.",
             path = lock_path.display(),

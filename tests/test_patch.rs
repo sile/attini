@@ -57,7 +57,7 @@ fn exec(root: &TempRoot) -> ToolExecutor {
     // this call is Add-time under a non-ignored parent, which Layer 3
     // also allows.
     git_init_and_add_all(root.path());
-    ToolExecutor::new(root.path(), Vec::new(), "test".to_string()).expect("executor")
+    ToolExecutor::new(root.path(), Vec::new()).expect("executor")
 }
 
 fn git_init_and_add_all(root: &Path) {
@@ -433,8 +433,8 @@ fn patch_add_absolute_path_inside_extra_read_root_parks_for_approval() {
     let root = TempRoot::new("patch-abs-extra-root");
     let extra = TempRoot::new("patch-abs-extra-source");
     let extra_canon = extra.path().canonicalize().expect("canon");
-    let executor = ToolExecutor::new(root.path(), vec![extra_canon.clone()], "test".to_string())
-        .expect("executor with extras");
+    let executor =
+        ToolExecutor::new(root.path(), vec![extra_canon.clone()]).expect("executor with extras");
     let target = extra
         .path()
         .join("hijack.md")
@@ -461,8 +461,7 @@ fn patch_update_relative_traversal_outside_workspace_parks_for_approval() {
     let extra_parent = TempRoot::new("patch-traversal-parent");
     extra_parent.write("victim.md", b"original\n");
     let extra_canon = extra_parent.path().canonicalize().expect("canon");
-    let executor =
-        ToolExecutor::new(root.path(), vec![extra_canon], "test".to_string()).expect("executor");
+    let executor = ToolExecutor::new(root.path(), vec![extra_canon]).expect("executor");
     // Construct a workspace-relative path that resolves outside root.
     let workspace_canon = root.path().canonicalize().expect("workspace canon");
     let rel_to_victim = pathdiff_naive(&workspace_canon, &extra_parent.path().join("victim.md"));
@@ -480,19 +479,13 @@ fn patch_update_relative_traversal_outside_workspace_parks_for_approval() {
 
 /// Build an executor whose workspace is initialised as a git repo,
 /// with pre-existing files at `initial_tracked` staged so they enter
-/// the tracked set. Both a session-local scratchpad (`test` session,
-/// mirroring the test helper above) and any `.attini/{other}/` dirs
-/// requested by the caller are created after `git add -A` so they
-/// stay untracked (matches the runtime shape where `.attini/` is
+/// the tracked set. The scratchpad is created after `git add -A` so it
+/// stays untracked (matches the runtime shape where `.attini/` is
 /// gitignored).
-fn exec_with_git(root: &TempRoot, other_sessions: &[&str]) -> ToolExecutor {
+fn exec_with_git(root: &TempRoot) -> ToolExecutor {
     git_init_and_add_all(root.path());
-    // Create scratchpad (SessionPaths equivalent) after git init.
-    fs::create_dir_all(root.path().join(".attini/test/scratchpad")).expect("mkdir scratchpad");
-    for other in other_sessions {
-        fs::create_dir_all(root.path().join(format!(".attini/{other}"))).expect("mkdir other");
-    }
-    ToolExecutor::new(root.path(), Vec::new(), "test".to_string()).expect("executor")
+    fs::create_dir_all(root.path().join(".attini/scratchpad")).expect("mkdir scratchpad");
+    ToolExecutor::new(root.path(), Vec::new()).expect("executor")
 }
 
 #[test]
@@ -502,7 +495,7 @@ fn layer1_rejects_git_metadata_add_bypasses_gitignore_check() {
     // check-ignore says "not ignored" and would allow Add. Layer 1
     // must catch it first.
     let root = TempRoot::new("layer1-git-add");
-    let executor = exec_with_git(&root, &[]);
+    let executor = exec_with_git(&root);
     fs::create_dir_all(root.path().join(".git/hooks")).expect("mkdir hooks");
     let err = executor
         .preview_patch(&inv(vec![add(".git/hooks/pre-commit", "#!/bin/sh")]))
@@ -528,7 +521,7 @@ fn layer1_rejects_syntactic_bypass_variants_of_git_metadata() {
     // the intermediate component (a file would make canonicalise
     // fail with ENOTDIR → UpdateOnMissingFile).
     fs::create_dir_all(root.path().join("noise-dir")).expect("mkdir noise-dir");
-    let executor = exec_with_git(&root, &[]);
+    let executor = exec_with_git(&root);
     for variant in [".git/HEAD", "./.git/HEAD", "noise-dir/../.git/HEAD"] {
         let err = executor
             .preview_patch(&inv(vec![update(variant, "ref\n", "hijack\n")]))
@@ -541,19 +534,14 @@ fn layer1_rejects_syntactic_bypass_variants_of_git_metadata() {
 }
 
 #[test]
-fn layer1_rejects_other_session_runtime_state() {
-    // I1: `main` session's agent must not touch `work` session's
-    // LOCK / conversation.jsonl even if the target somehow becomes
-    // git-tracked.
-    let root = TempRoot::new("layer1-other-session");
-    root.write(".attini/work/LOCK", b"{\"pid\":123}");
-    let executor = exec_with_git(&root, &[]);
+fn layer1_rejects_runtime_state() {
+    // I1: the agent must not touch `.attini/LOCK` even if the target
+    // somehow becomes git-tracked.
+    let root = TempRoot::new("layer1-runtime-state");
+    root.write(".attini/LOCK", b"{\"pid\":123}");
+    let executor = exec_with_git(&root);
     let err = executor
-        .preview_patch(&inv(vec![update(
-            ".attini/work/LOCK",
-            "{\"pid\":123}",
-            "x",
-        )]))
+        .preview_patch(&inv(vec![update(".attini/LOCK", "{\"pid\":123}", "x")]))
         .expect_err("reject");
     assert!(
         matches!(err, PatchError::ExcludedPath { .. }),
@@ -565,7 +553,7 @@ fn layer1_rejects_other_session_runtime_state() {
 fn layer1_rejects_workspace_permissions() {
     let root = TempRoot::new("layer1-workspace-scoped");
     root.write(".attini/permissions.jsonl", b"{\"command_prefixes\":[]}");
-    let executor = exec_with_git(&root, &[]);
+    let executor = exec_with_git(&root);
     let err = executor
         .preview_patch(&inv(vec![update(
             ".attini/permissions.jsonl",
@@ -582,10 +570,10 @@ fn layer2_scratchpad_add_is_writable_with_subdir_auto_create() {
     // so an Add there is not the usual `IgnoredParent` hard-reject: it
     // resolves (creating the subdir) but is parked for approval.
     let root = TempRoot::new("layer2-scratchpad-subdir");
-    let executor = exec_with_git(&root, &[]);
+    let executor = exec_with_git(&root);
     let (_, preview) = executor
         .preview_patch(&inv(vec![add(
-            ".attini/test/scratchpad/plans/2026-08-05.md",
+            ".attini/scratchpad/plans/2026-08-05.md",
             "# plan\n",
         )]))
         .expect("scratchpad subdir Add ok");
@@ -598,18 +586,18 @@ fn layer2_scratchpad_add_is_writable_with_subdir_auto_create() {
 
 #[test]
 fn layer2_syntactic_bypass_does_not_leak_side_effect_outside_scratchpad() {
-    // Regression for N2-I1: `.attini/test/scratchpad/../../../malicious/foo.md`
+    // Regression for N2-I1: `.attini/scratchpad/../../../malicious/foo.md`
     // syntactically normalises to `malicious/foo.md`, so the Layer 2
     // pre-create MUST NOT run (no `malicious/` directory created)
     // and the Add falls through to Layer 3.
     let root = TempRoot::new("layer2-syntactic-bypass");
-    let executor = exec_with_git(&root, &[]);
+    let executor = exec_with_git(&root);
     // The path normalises to `malicious/foo.md` (inside the
     // workspace), so it falls through to Layer 3 and previews as a
     // normal Add. Whatever the outcome, Layer 2's pre-create must
     // not have run for the scratchpad-looking prefix.
     let _ = executor.preview_patch(&inv(vec![add(
-        ".attini/test/scratchpad/../../../malicious/foo.md",
+        ".attini/scratchpad/../../../malicious/foo.md",
         "gotcha",
     )]));
     assert!(
@@ -619,37 +607,9 @@ fn layer2_syntactic_bypass_does_not_leak_side_effect_outside_scratchpad() {
 }
 
 #[test]
-fn layer2_other_session_scratchpad_is_not_layer2() {
-    // Only the current session's scratchpad gets the Layer-2 treatment
-    // (writable-but-approval-gated is identical here, but the point is
-    // that another session's scratchpad is not specially handled). It
-    // falls through to Layer 3, which sees the path as untracked and
-    // requires approval (`NeedsApproval`), not a hard rejection.
-    let root = TempRoot::new("layer2-other-session-scratchpad");
-    fs::create_dir_all(root.path().join(".attini/other/scratchpad"))
-        .expect("mkdir other scratchpad");
-    let executor = exec_with_git(&root, &["other"]);
-    root.write(".attini/other/scratchpad/notes.md", b"prev\n");
-    let (_, preview) = executor
-        .preview_patch(&inv(vec![update(
-            ".attini/other/scratchpad/notes.md",
-            "prev\n",
-            "hijack",
-        )]))
-        .expect("other session scratchpad previews but needs approval");
-    // File was created after git add, so tracked set does not contain
-    // it → not auto-approved, and flagged as not revertible.
-    assert!(!preview.auto_approve, "must not be Layer 2");
-    assert!(
-        preview.not_revertible.is_some(),
-        "untracked → not revertible"
-    );
-}
-
-#[test]
 fn layer3_update_on_untracked_file_needs_approval() {
     let root = TempRoot::new("layer3-untracked");
-    let executor = exec_with_git(&root, &[]);
+    let executor = exec_with_git(&root);
     // Create AFTER git init → untracked.
     root.write("untracked.md", b"before\n");
     let (_, preview) = executor
@@ -663,7 +623,7 @@ fn layer3_update_on_untracked_file_needs_approval() {
 fn layer3_update_allows_tracked_file() {
     let root = TempRoot::new("layer3-tracked");
     root.write("tracked.md", b"before\n");
-    let executor = exec_with_git(&root, &[]); // git add -A picks up tracked.md
+    let executor = exec_with_git(&root); // git add -A picks up tracked.md
     executor
         .preview_patch(&inv(vec![update("tracked.md", "before\n", "after\n")]))
         .expect("tracked Update ok");
@@ -674,7 +634,7 @@ fn layer3_add_rejects_when_parent_is_gitignored() {
     let root = TempRoot::new("layer3-ignored-parent");
     root.write(".gitignore", b"ignored/\n");
     root.write("ignored/keep", b"placeholder"); // ensure dir exists
-    let executor = exec_with_git(&root, &[]);
+    let executor = exec_with_git(&root);
     let err = executor
         .preview_patch(&inv(vec![add("ignored/new.md", "x")]))
         .expect_err("reject");
@@ -692,7 +652,7 @@ fn layer3_in_invocation_add_then_update_is_allowed() {
     // via apply_patch (Session::open would not be called in this
     // test but the tracked set mutation is done in apply_patch).
     let root = TempRoot::new("layer3-add-then-update");
-    let executor = exec_with_git(&root, &[]);
+    let executor = exec_with_git(&root);
     let add_inv = inv(vec![add("new.md", "hello\n")]);
     let (hashes, _) = executor.preview_patch(&add_inv).expect("preview add");
     executor.apply_patch(&add_inv, &hashes).expect("apply add");
@@ -710,9 +670,8 @@ fn layer3_in_invocation_add_then_update_is_allowed() {
 fn layer4_not_in_git_repo_needs_approval_for_all_writes() {
     // No git init here — Layer 4 fallback kicks in.
     let root = TempRoot::new("layer4-not-a-repo");
-    fs::create_dir_all(root.path().join(".attini/test/scratchpad")).expect("mkdir scratchpad");
-    let executor =
-        ToolExecutor::new(root.path(), Vec::new(), "test".to_string()).expect("executor");
+    fs::create_dir_all(root.path().join(".attini/scratchpad")).expect("mkdir scratchpad");
+    let executor = ToolExecutor::new(root.path(), Vec::new()).expect("executor");
     // Any non-scratchpad Update / Add requires approval outside a repo.
     root.write("outside.md", b"pre\n");
     let (_, preview) = executor
@@ -723,7 +682,7 @@ fn layer4_not_in_git_repo_needs_approval_for_all_writes() {
     // Scratchpad outside a repo is writable (not hard-rejected) but,
     // like every non-tracked write, requires approval.
     let (_, sp_preview) = executor
-        .preview_patch(&inv(vec![add(".attini/test/scratchpad/note.md", "hi")]))
+        .preview_patch(&inv(vec![add(".attini/scratchpad/note.md", "hi")]))
         .expect("scratchpad write ok even without git");
     assert!(
         !sp_preview.auto_approve,
@@ -741,7 +700,7 @@ fn write_allow_rule_permits_untracked_update() {
     // A non-tracked Update needs approval under Layer 3 unless an
     // explicit `write` `allow:true` rule covers it.
     let root = TempRoot::new("write-allow-untracked");
-    let mut executor = exec_with_git(&root, &[]);
+    let mut executor = exec_with_git(&root);
     root.write("notes/draft.md", b"before\n");
     executor.set_write_rules(vec![Rule::write(true, "notes".to_string())]);
     let (hashes, _) = executor
@@ -763,16 +722,13 @@ fn write_allow_rule_permits_scratchpad_write() {
     // scratchpad write (the Layer-2 region is consulted by the rule,
     // not hard-allowed on its own).
     let root = TempRoot::new("write-allow-scratchpad");
-    fs::create_dir_all(root.path().join(".attini/test/scratchpad")).expect("mkdir scratchpad");
-    root.write(".attini/test/scratchpad/notes.md", b"prev\n");
-    let mut executor = exec_with_git(&root, &[]);
-    executor.set_write_rules(vec![Rule::write(
-        true,
-        ".attini/test/scratchpad".to_string(),
-    )]);
+    fs::create_dir_all(root.path().join(".attini/scratchpad")).expect("mkdir scratchpad");
+    root.write(".attini/scratchpad/notes.md", b"prev\n");
+    let mut executor = exec_with_git(&root);
+    executor.set_write_rules(vec![Rule::write(true, ".attini/scratchpad".to_string())]);
     let (_, preview) = executor
         .preview_patch(&inv(vec![update(
-            ".attini/test/scratchpad/notes.md",
+            ".attini/scratchpad/notes.md",
             "prev\n",
             "next\n",
         )]))
@@ -789,7 +745,7 @@ fn write_deny_rule_rejects_tracked_update() {
     // `write` `allow:false` rule overrides it and refuses.
     let root = TempRoot::new("write-deny-tracked");
     root.write("tracked.md", b"before\n");
-    let mut executor = exec_with_git(&root, &[]);
+    let mut executor = exec_with_git(&root);
     executor.set_write_rules(vec![Rule::write(false, "tracked.md".to_string())]);
     let err = executor
         .preview_patch(&inv(vec![update("tracked.md", "before\n", "after\n")]))
@@ -806,7 +762,7 @@ fn write_rules_absent_falls_back_to_git_heuristic() {
     // No write rules: a non-tracked Update still needs approval (not
     // auto-approved), exactly as before the write-rule feature.
     let root = TempRoot::new("write-fallback");
-    let executor = exec_with_git(&root, &[]);
+    let executor = exec_with_git(&root);
     root.write("untracked.md", b"before\n");
     let (_, preview) = executor
         .preview_patch(&inv(vec![update("untracked.md", "before\n", "after\n")]))

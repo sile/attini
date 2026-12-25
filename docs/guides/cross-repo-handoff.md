@@ -38,7 +38,7 @@ prints what repo A's session last said.
 ## Piping the end of a session
 
 `attini last` prints the model's reply to the last prompt of a session, read
-from `.attini/<NAME>/conversation.jsonl` with no model and nothing written. So
+from `.attini/conversation.jsonl` with no model and nothing written. So
 the same hand-off can be a pipe instead of a copy-and-paste:
 
 ```shell

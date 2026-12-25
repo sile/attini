@@ -119,7 +119,7 @@ fn declined_first_response_is_parked_and_approve_runs_the_call() {
         output.status.code(),
         String::from_utf8_lossy(&output.stderr)
     );
-    let text = std::fs::read_to_string(dir.0.join(".attini/main/conversation.jsonl"))
+    let text = std::fs::read_to_string(dir.0.join(".attini/conversation.jsonl"))
         .expect("read conversation");
     let last = text.lines().last().expect("last line");
     assert!(
@@ -132,7 +132,7 @@ fn declined_first_response_is_parked_and_approve_runs_the_call() {
         !text.contains("tools_declined"),
         "no synthetic decline result should be written: {text}"
     );
-    let pending = std::fs::read_to_string(dir.0.join(".attini/main/pending.json"))
+    let pending = std::fs::read_to_string(dir.0.join(".attini/pending.json"))
         .expect("pending.json must exist");
     assert!(
         pending.contains("echo declined-ran") && pending.contains("\"tool_kind\":\"command\""),
@@ -149,7 +149,7 @@ fn declined_first_response_is_parked_and_approve_runs_the_call() {
         .output()
         .expect("run attini approve");
     let _ = server.join();
-    let text = std::fs::read_to_string(dir.0.join(".attini/main/conversation.jsonl"))
+    let text = std::fs::read_to_string(dir.0.join(".attini/conversation.jsonl"))
         .expect("read conversation");
     assert!(
         text.contains("declined-ran"),
@@ -158,7 +158,7 @@ fn declined_first_response_is_parked_and_approve_runs_the_call() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(
-        !dir.0.join(".attini/main/pending.json").exists(),
+        !dir.0.join(".attini/pending.json").exists(),
         "pending.json must be cleared after approve"
     );
 }

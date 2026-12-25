@@ -26,6 +26,17 @@ can distinguish "not implemented yet" from "intentionally not there".
   context is ever needed, put it in the prompt explicitly (or paste via
   `--stdin`).
 
+### 1b. Named sessions (`-s/--session`, `ATTINI_SESSION_NAME`)
+
+- **What:** choosing a session by name (`-s NAME` / `ATTINI_SESSION_NAME`),
+  with each session living under `.attini/<NAME>/`.
+- **Status:** removed. State now lives directly under `.attini/`.
+- **Why not:** no invocation chose a name other than the one implicit
+  session; the flag and the env var were a contract with no caller, and the
+  `<NAME>` directory existed only for a plural nobody used. A second
+  history is another working directory with its own `.attini/`, or a copy
+  (`cp -r .attini .attini-old`), made with ordinary shell tools.
+
 ### 2. Subagent / delegation
 
 - **What:** a `subagent_run` tool that spawned a child `attini tell` in a
