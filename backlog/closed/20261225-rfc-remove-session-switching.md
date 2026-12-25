@@ -224,3 +224,29 @@ to get to.
 
 ## Outcome
 
+Implemented in commit `42cdb52` (PR #8, merged as `4b58f61`).
+
+The session tier is gone: `session_paths()` takes no name and returns
+`.attini/`, `Session::open()` and `permissions::load()` take no argument,
+name validation is removed, and `-s/--session` plus `ATTINI_SESSION_NAME`
+are removed from every subcommand. `--grant` is a value-less flag on
+`approve` that appends the rule to `.attini/permissions.jsonl`;
+`GrantRequest`/`GrantScope` are gone in favour of
+`TellConfig.remember_grant: bool`. `ToolExecutor::new` drops the session
+name and its scratchpad root is `.attini/scratchpad/`.
+
+Open questions settled as recommended: the status line no longer prints
+`session=main`, `--grant` keeps its name (a rename is a separate change),
+`--grant` stays on `approve` only, and `last`/`status` do not take a path
+argument.
+
+Deviations: none to the design. The two-tier permission tests were
+collapsed into one file (the "other session" guard cases in
+`tests/test_patch.rs` and `tests/prop_patch_write_guards.rs` have no
+counterpart once there is a single session). `last` with a missing
+`.attini/conversation.jsonl` prints `.attini/conversation.jsonl not
+found` instead of naming a session. `docs/design/approve-command.md`,
+`patch-grant-scope.md`, and `read-approval.md` keep their historical
+`--grant session|workspace` text as design records of the time they were
+written.
+
