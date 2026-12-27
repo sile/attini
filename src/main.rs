@@ -35,6 +35,12 @@ const MAX_STDIN_BYTES: usize = 1024 * 1024;
 /// reply text itself, before it is wrapped in its marker block.
 const MAX_QUOTE_BYTES: usize = 1024 * 1024;
 
+/// Preview of a quoted reply echoed to stderr before the model runs: at most
+/// this many lines or [`QUOTE_PREVIEW_CHARS`] Unicode scalar values, whichever
+/// comes first.
+const QUOTE_PREVIEW_LINES: usize = 10;
+const QUOTE_PREVIEW_CHARS: usize = 1024;
+
 // String forms of the tool-call cap defaults, exposed here because
 // noargs' `default()` needs a `&'static str`. Kept in sync with the
 // numeric constants in `attini::tell_cli` by
@@ -117,8 +123,128 @@ fn append_quote_aux(prompt: String, path: &str, reply_text: &str) -> String {
 /// quote; `attini last` prints the pending requests instead), has no reply
 /// yet, or has a reply larger than [`MAX_QUOTE_BYTES`]. Reads the session
 /// directory without taking its `LOCK` and without writing to it.
-fn read_quote_reply(path: &str) -> Result<String, RunError> {
+/// Resolve a `--quote PATH` value to the state directory to read: `PATH`
+/// itself when it is named `.attini`, else `<PATH>/.attini` when that is a
+/// directory, else `PATH` as-is (so a plain directory with no `.attini/`
+/// below it reports the same "no conversation.jsonl" error as before).
+fn resolve_quote_dir(path: &str) -> PathBuf {
     let dir = Path::new(path);
+    if dir.file_name().is_some_and(|n| n == ".attini") {
+        return dir.to_path_buf();
+    }
+    let nested = dir.join(".attini");
+    if nested.is_dir() {
+        return nested;
+    }
+    dir.to_path_buf()
+}
+
+/// Normalize a path for display without touching the filesystem (not
+/// canonicalised): drop `.` components, resolve `..` against a preceding
+/// normal component, and keep a leading `/` or `..` as written.
+fn normalize_display_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out: Vec<Component<'_>> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.last(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out.iter().collect()
+}
+
+/// Split a text into line spans as `[start, end)` char indices, the same
+/// way `str::lines` splits (a trailing newline does not make a last line,
+/// and a blank line is a `start == end` span), except a blank line in the
+/// middle is a span too so line counts stay matched to the input.
+fn char_line_spans(chars: &[char]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut start = 0usize;
+    for (i, &c) in chars.iter().enumerate() {
+        if c == '\n' {
+            spans.push((start, i));
+            start = i + 1;
+        }
+    }
+    if start < chars.len() {
+        spans.push((start, chars.len()));
+    }
+    spans
+}
+
+/// Build the stderr preview of one quoted reply: a header naming the state
+/// directory that was read, the start of the reply, and a tail line saying
+/// what was omitted when the reply is larger than the cap.
+fn format_quote_preview(dir: &Path, reply_text: &str) -> String {
+    let shown_dir = normalize_display_path(dir);
+    let mut out = format!("quoted {}:", shown_dir.display());
+    // Count what is shown by characters (Unicode scalar values), not bytes.
+    let chars: Vec<char> = reply_text.chars().collect();
+    let total_chars = chars.len();
+    let lines: Vec<(usize, usize)> = char_line_spans(&chars);
+    let first_non_blank = lines
+        .iter()
+        .position(|&(start, end)| !chars[start..end].iter().all(|c| c.is_whitespace()))
+        .unwrap_or(0);
+    let body = &lines[first_non_blank..];
+    let mut printed_lines = 0usize;
+    let mut printed_chars = 0usize;
+    let mut shown_end = total_chars;
+    let mut cut = false;
+    for &(start, end) in body {
+        if printed_lines >= QUOTE_PREVIEW_LINES {
+            cut = true;
+            shown_end = start;
+            break;
+        }
+        let line_chars = end - start;
+        if printed_chars + line_chars > QUOTE_PREVIEW_CHARS {
+            let room = QUOTE_PREVIEW_CHARS - printed_chars;
+            out.push('\n');
+            out.extend(&chars[start..start + room]);
+            printed_lines += 1;
+            cut = true;
+            shown_end = start + room;
+            break;
+        }
+        out.push('\n');
+        out.extend(&chars[start..end]);
+        printed_chars += line_chars;
+        printed_lines += 1;
+    }
+    // Anything not shown is in the tail, even when the cut landed on a line
+    // boundary; the count is of the characters of the reply, which counts
+    // the skipped leading blank lines (`shown_end` is the index where the
+    // printed part ends).
+    if cut {
+        let omitted_lines = body.len().saturating_sub(printed_lines);
+        let omitted_chars = total_chars.saturating_sub(shown_end);
+        out.push_str(&format!(
+            "\n... ({omitted_lines} more lines, {omitted_chars} chars)"
+        ));
+    }
+    out
+}
+
+/// Read one `--quote` session's last reply: validate that `path` resolves to
+/// a state directory with a reply to quote, then return the reply text.
+///
+/// `path` is the directory the human typed: the `.attini` directory itself,
+/// or a directory that has one under it. Errors name `path` when it is not a
+/// directory, has no `conversation.jsonl`, is waiting for approval (there is
+/// no reply to quote; `attini last` prints the pending requests instead), has
+/// no reply yet, or has a reply larger than [`MAX_QUOTE_BYTES`]. Reads the
+/// state directory without taking its `LOCK` and without writing to it.
+fn read_quote_reply(path: &str) -> Result<String, RunError> {
+    let dir = resolve_quote_dir(path);
     if !dir.is_dir() {
         return Err(RunError::Runtime(format!(
             "--quote {path}: not a session directory"
@@ -155,11 +281,16 @@ fn read_quote_reply(path: &str) -> Result<String, RunError> {
 
 /// Read the `--quote` replies in the order the flags were given. Each path
 /// is validated and read up front, before any model call starts and before
-/// `--stdin` is read.
+/// `--stdin` is read. After a reply is read, its resolved state directory and
+/// the start of the reply are printed to stderr, so a wrong path is visible
+/// before the model spends tokens on it.
 fn read_quote_auxiliary(paths: &[String]) -> Result<Vec<(String, String)>, RunError> {
     let mut out = Vec::with_capacity(paths.len());
     for path in paths {
-        out.push((path.clone(), read_quote_reply(path)?));
+        let reply = read_quote_reply(path)?;
+        let dir = resolve_quote_dir(path);
+        eprintln!("{}", format_quote_preview(&dir, &reply));
+        out.push((path.clone(), reply));
     }
     Ok(out)
 }
@@ -396,17 +527,20 @@ fn try_run_tell(args: &mut noargs::RawArgs) -> Result<CommandOutcome, RunError> 
 
     // `--quote` is repeatable, collected in the shape `--image` uses: the
     // order is the order the flags were written, and the order the replies
-    // reach the prompt. The value is a session directory path -- the
-    // `.attini` directory itself -- so a session
-    // in another working directory can be quoted by its path.
+    // reach the prompt. The value is a directory whose `.attini/` holds the
+    // state to quote (a repository or working directory); passing the
+    // `.attini` directory itself still works. The resolving is done by
+    // `resolve_quote_dir` inside `read_quote_reply`.
     let mut quotes: Vec<String> = Vec::new();
     let quote_opt = noargs::opt("quote").short('q').ty("PATH").doc(
         "Append another session's last reply (what `attini last` prints) to this turn's \
-         prompt as a `--- <PATH> last reply ---` block. PATH is a session directory \
-         (`.attini`). Repeatable; blocks appear in flag order, \
-         before any `--stdin` block. Errors if PATH is not a session directory, has no \
-         reply yet, is waiting for approval, or has a reply over 1 MiB. Read-only: no \
-         LOCK is taken on the quoted session.",
+         prompt as a `--- <PATH> last reply ---` block. PATH is a directory whose \
+         `.attini/` holds the state to quote (a repository or working directory); passing \
+         the `.attini` directory itself still works. Repeatable; blocks appear in flag \
+         order, before any `--stdin` block. Errors if PATH has no conversation.jsonl, has \
+         no reply yet, is waiting for approval, or has a reply over 1 MiB. Read-only: no \
+         LOCK is taken on the quoted session. The resolved `.attini` directory and the \
+         start of the reply are echoed to stderr.",
     );
     while let Some(o) = quote_opt
         .take(args)
@@ -897,5 +1031,100 @@ mod tests {
             RunError::Runtime(msg) => assert!(msg.contains("no reply yet"), "{msg}"),
             _ => panic!("expected Runtime error"),
         }
+    }
+
+    #[test]
+    fn resolve_quote_dir_takes_a_plain_directory_to_its_attini() {
+        let root =
+            std::env::temp_dir().join(format!("attini-resolve-quote-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = root.join("repo").join(".attini");
+        std::fs::create_dir_all(&state).unwrap();
+        let repo = root.join("repo");
+        assert_eq!(resolve_quote_dir(repo.to_str().unwrap()), state);
+        assert_eq!(resolve_quote_dir(state.to_str().unwrap()), state);
+        let state_slash = format!("{}/", state.to_str().unwrap());
+        assert_eq!(resolve_quote_dir(&state_slash), state);
+        // A directory with no `.attini` below it stays as written.
+        let plain = root.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert_eq!(resolve_quote_dir(plain.to_str().unwrap()), plain);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_quote_reply_resolves_a_repository_directory() {
+        let root =
+            std::env::temp_dir().join(format!("attini-quote-repo-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = root.join("other").join(".attini");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(
+            state.join("conversation.jsonl"),
+            concat!(
+                r#"{"kind":"user","ts":1,"text":"hi"}"#,
+                "\n",
+                r#"{"kind":"assistant","ts":2,"content":"from the other repo","tool_calls":[]}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let repo = root.join("other");
+        let reply = read_quote_reply(repo.to_str().unwrap()).unwrap_or_else(|e| match e {
+            RunError::Runtime(msg) => panic!("{msg}"),
+            RunError::Usage(e) => panic!("{e:?}"),
+        });
+        assert_eq!(reply, "from the other repo");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn normalize_display_path_drops_curdir_and_resolves_parent() {
+        assert_eq!(
+            normalize_display_path(Path::new("./other/.attini")),
+            PathBuf::from("other/.attini")
+        );
+        assert_eq!(
+            normalize_display_path(Path::new("../other/.attini")),
+            PathBuf::from("../other/.attini")
+        );
+        assert_eq!(
+            normalize_display_path(Path::new("a/b/../other/.attini")),
+            PathBuf::from("a/other/.attini")
+        );
+    }
+
+    #[test]
+    fn quote_preview_shows_the_head_and_a_tail() {
+        let dir = Path::new("./other/.attini");
+        let reply = "line one\nline two";
+        assert_eq!(
+            format_quote_preview(dir, reply),
+            "quoted other/.attini:\nline one\nline two"
+        );
+
+        let long = (1..=15)
+            .map(|i| format!("l{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let out = format_quote_preview(dir, &long);
+        assert!(out.starts_with("quoted other/.attini:\nl1\nl2\n"), "{out}");
+        assert!(out.ends_with("\n... (5 more lines, 19 chars)"), "{out}");
+
+        // A first line that is blank starts at the first non-blank line;
+        // the tail does not count the skipped blank lines as omitted.
+        let out = format_quote_preview(dir, "\n\nhello");
+        assert_eq!(out, "quoted other/.attini:\nhello");
+    }
+
+    #[test]
+    fn quote_preview_caps_characters_not_bytes() {
+        let dir = Path::new(".attini");
+        let reply = "あ".repeat(QUOTE_PREVIEW_CHARS + 10);
+        let out = format_quote_preview(dir, &reply);
+        let body = out.strip_prefix("quoted .attini:\n").unwrap();
+        let body = body.split('\n').next().unwrap();
+        assert_eq!(body.chars().count(), QUOTE_PREVIEW_CHARS);
+        assert!(out.ends_with("\n... (0 more lines, 10 chars)"), "{out}");
     }
 }

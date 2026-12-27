@@ -160,11 +160,14 @@ empty.
 `--quote PATH` / `-q PATH` appends another session's last reply (what
 `attini last` prints) to the prompt as a `--- <PATH> last reply ---` block, so
 context from a session in another directory is carried over without `cd` and a
-pipe. `PATH` is a session directory (`.attini`);
-repeat the flag to quote several sessions. The blocks come in flag order,
-before any `--stdin` block. The quoted session is read, not locked or written.
-It is an error if `PATH` is not a session directory, has no reply yet, is
-waiting for approval, or has a reply over 1 MiB.
+pipe. `PATH` is a directory whose `.attini/` holds the state to quote (a
+repository or working directory); passing the `.attini` directory itself still
+works. Repeat the flag to quote several sessions. The blocks come in flag
+order, before any `--stdin` block. The quoted session is read, not locked or
+written. It is an error if `PATH` has no `conversation.jsonl`, has no reply
+yet, is waiting for approval, or has a reply over 1 MiB. The resolved `.attini`
+directory and the start of the reply are echoed to stderr before the model
+runs, so a typo is visible at a glance.
 
 Extra positional tokens are now rejected as a usage error (`attini tell hello
 world` fails instead of silently dropping `world`), so multi-word prompts must
@@ -448,7 +451,7 @@ sending half of a hand-off between sessions:
 attini last
 attini last | (cd ../other-repo && attini tell --stdin "Continue.")
 # or, without the pipe:
-(cd ../other-repo && attini tell --quote ../this-repo/.attini "Continue.")
+(cd ../other-repo && attini tell --quote ../this-repo "Continue.")
 ```
 
 ## Environment variables
