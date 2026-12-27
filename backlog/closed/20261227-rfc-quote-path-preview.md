@@ -192,3 +192,26 @@ was read.
 
 ## Outcome
 
+Implemented in `9e15ed5` (PR #9, merge `b44d0fe`), no deviations from
+the design. The open questions were settled as recommended: the preview
+is capped at 10 lines or 1024 characters (Unicode scalar values), the
+prompt header carries `PATH` as typed, the error prefix carries the typed
+`PATH`, the preview ignores `ATTINI_STATUS_LINE`, and the preview header
+shows the resolved `.attini` path normalized without canonicalising.
+
+Notes from the implementation:
+
+- `resolve_quote_dir` returns `PATH` as-is when neither rule matches, so
+  the existing `--quote {path}: no conversation.jsonl; not a session
+  directory` error is unchanged and still names the typed path; the
+  alternative of naming the resolved path in that message was not taken.
+- The preview is printed from `read_quote_auxiliary` after each reply is
+  read, before the start-of-turn status line and before `InvocationStart`.
+- Character counting is `text.chars().count()`; the tail line
+  `... (N more lines, M chars)` is printed whenever the cap was exceeded,
+  including when the cut lands on a line boundary.
+- `tests/test_quote_resolution.rs` covers resolution and the stderr
+  preview end to end against a local mock server; unit tests in
+  `src/main.rs` cover `resolve_quote_dir`, `normalize_display_path` and
+  `format_quote_preview`.
+
