@@ -1,8 +1,7 @@
 # Intentionally not supported
 
-**Status:** Implemented. Asserted publicly in the README's
-[Intentionally not supported](../../README.md#intentionally-not-supported)
-section; this document is the extended rationale.
+**Status:** Implemented. This document is the list; the README no longer
+repeats it.
 
 ## Why this note exists
 
